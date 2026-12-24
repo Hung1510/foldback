@@ -38,13 +38,15 @@ And the things you'd expect: tabs, two panes, drag and drop, Git status, fuzzy f
 
 ## Install
 
-With [Rust](https://rustup.rs) installed:
+Download the latest version for Windows, macOS or Linux from [Releases](https://github.com/Hung1510/foldback/releases), unpack it, and run `foldback`. The `fb` command line is in the same archive.
+
+Builds are not signed yet. Windows SmartScreen will warn you: choose *More info*, then *Run anyway*. The Linux build needs Ubuntu 24.04 or something as recent.
+
+Or build it with [Rust](https://rustup.rs):
 
 ```sh
 cargo install --git https://github.com/Hung1510/foldback foldback foldback-cli
 ```
-
-That gives you `foldback`, the app, and `fb`, the command line. To try it without Rust, open the latest green run under [Actions](https://github.com/Hung1510/foldback/actions/workflows/ci.yml) and download the artifact for your system (needs a GitHub login). Builds are not signed yet, so Windows SmartScreen will ask.
 
 ## `fb`, the same thing in a terminal
 
