@@ -12,13 +12,17 @@ authors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 dirs = "6"
 git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 ignore = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
+flate2 = "1"
 nucleo-matcher = "0.3"
 rayon = "1"
+tar = { version = "0.4", default-features = false }
+time = { version = "0.3", features = ["local-offset"] }
 regex = "1"
 
 [dev-dependencies]

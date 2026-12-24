@@ -1,7 +1,7 @@
 //! What a person asks for, turned into journaled operations. The app and the CLI share these.
 
 use crate::{
-    Error, Result, git,
+    Error, Result, archive, git,
     journal::{Journal, Kind},
     ops::{self, Clash, Progress, Step},
     paths::human_size,
@@ -141,5 +141,114 @@ pub fn transfer_as(j: &Journal, from: &Path, to: &Path, moving: bool, clash: Cla
         }
         steps.push(if moving { Step::Move { from, to } } else { Step::Copy { from, to } });
         Ok(steps)
+    })
+}
+
+/// Takes tracked files back to what Git has staged, like `git restore`, except that it can be undone.
+/// Files Git does not track are left alone.
+pub fn discard(j: &Journal, root: &Path, paths: &[PathBuf], p: &Progress) -> Result<u64> {
+    let snap = git::snapshot(root)?;
+    let mut files: Vec<PathBuf> = paths.iter().flat_map(|p| snap.edited(p)).collect();
+    files.sort();
+    files.dedup();
+    let title = match &files[..] {
+        [] => return Err(Error::Refused("no changes to discard".into())),
+        [one] => format!("Discarded changes in {}", name(one)),
+        many => format!("Discarded changes in {} files", many.len()),
+    };
+    j.perform(Kind::Discard, title, p, |s| {
+        let mut steps = Vec::new();
+        let mut made = std::collections::HashSet::new();
+        for rel in &files {
+            p.check()?;
+            let dest = root.join(rel);
+            let mut parents: Vec<&Path> = dest.ancestors().skip(1).take_while(|a| !ops::exists(a)).collect();
+            parents.reverse();
+            for dir in parents {
+                if made.insert(dir.to_path_buf()) {
+                    steps.push(Step::Mkdir { path: dir.into() });
+                }
+            }
+            let staged = s.take(&dest)?;
+            git::export_staged(root, rel, &staged)?;
+            if ops::exists(&dest) {
+                steps.push(Step::Move { from: dest.clone(), to: s.take(&dest)? });
+            }
+            steps.push(Step::Move { from: staged, to: dest });
+        }
+        Ok(steps)
+    })
+}
+
+/// Copies files and folders as they were at commit `id` into `dest`, an ordinary folder.
+pub fn copy_from_past(
+    j: &Journal,
+    root: &Path,
+    id: &str,
+    rels: &[PathBuf],
+    dest: &Path,
+    clash: Clash,
+    p: &Progress,
+) -> Result<u64> {
+    let title = format!("Copied {} from {} to {}", some(rels), &id[..id.len().min(8)], name(dest));
+    let dest = absolute(&[dest.into()]).remove(0);
+    j.perform(Kind::Copy, title, p, |s| {
+        let mut steps = Vec::new();
+        for rel in rels {
+            p.check()?;
+            let mut to = dest.join(rel.file_name().unwrap_or_default());
+            let staged = s.take(&to)?;
+            if ops::exists(&to) {
+                match clash {
+                    Clash::Refuse => return Err(Error::Exists(to)),
+                    Clash::Skip => continue,
+                    Clash::KeepBoth => to = ops::free_name(&to, to.is_dir(), &Default::default()),
+                    Clash::Replace => steps.push(Step::Move { from: to.clone(), to: s.take(&to)? }),
+                }
+            }
+            git::export(root, id, rel, &staged)?;
+            steps.push(Step::Move { from: staged, to });
+        }
+        Ok(steps)
+    })
+}
+
+/// Unpacks `file` next to itself, always into one new item, never spilled over the folder.
+pub fn extract(j: &Journal, file: &Path, p: &Progress) -> Result<u64> {
+    let file = absolute(&[file.into()]).remove(0);
+    let stem = archive::stem(&name(&file))
+        .ok_or_else(|| Error::Refused(format!("{} is not a zip or tar archive", name(&file))))?;
+    j.perform(Kind::Extract, format!("Extracted {}", name(&file)), p, |s| {
+        let staged = s.take(&file.with_file_name(&stem))?;
+        archive::extract(&file, &staged, p)?;
+        let items: Vec<PathBuf> =
+            std::fs::read_dir(&staged).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        // Many archives already hold a single folder. Wrapping it again would only add a level.
+        let from = match &items[..] {
+            [one] if one.is_dir() => one.clone(),
+            _ => staged,
+        };
+        let mut to = file.with_file_name(from.file_name().unwrap_or_default());
+        if ops::exists(&to) {
+            to = ops::free_name(&to, true, &Default::default());
+        }
+        Ok(vec![Step::Move { from, to }])
+    })
+}
+
+/// Packs `paths`, which share a folder, into a new zip beside them.
+pub fn compress(j: &Journal, paths: &[PathBuf], p: &Progress) -> Result<u64> {
+    let paths = absolute(paths);
+    let first = paths.first().ok_or_else(|| Error::Refused("nothing to compress".into()))?;
+    let parent = first.parent().unwrap_or(first);
+    let base = if paths.len() == 1 { name(first) } else { name(parent) };
+    let mut to = parent.join(format!("{base}.zip"));
+    if ops::exists(&to) {
+        to = ops::free_name(&to, false, &Default::default());
+    }
+    j.perform(Kind::Compress, format!("Compressed {} to {}", some(&paths), name(&to)), p, |s| {
+        let staged = s.take(&to)?;
+        archive::compress(&paths, &staged, p)?;
+        Ok(vec![Step::Move { from: staged, to }])
     })
 }

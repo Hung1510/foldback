@@ -37,9 +37,28 @@ pub struct Snapshot {
     pub changed: usize,
     files: HashMap<PathBuf, Status>,
     folders: HashMap<PathBuf, Status>,
+    staged_gone: std::collections::HashSet<PathBuf>,
 }
 
 impl Snapshot {
+    /// Tracked files at or under `path` whose content on disk differs from what is staged.
+    pub fn edited(&self, path: &Path) -> Vec<PathBuf> {
+        let Ok(at) = path.strip_prefix(&self.root) else { return vec![] };
+        let mut out: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|(p, s)| p.starts_with(at) && self.on_disk(p, **s))
+            .map(|(p, _)| p.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn on_disk(&self, rel: &Path, s: Status) -> bool {
+        // Deletions that are staged have nothing in the index to go back to.
+        s == Status::Modified || (s == Status::Deleted && !self.staged_gone.contains(rel))
+    }
+
     pub fn status(&self, path: &Path) -> Option<Status> {
         let rel = path.strip_prefix(&self.root).ok()?;
         let own = self.files.get(rel).or_else(|| self.folders.get(rel)).copied();
@@ -93,6 +112,9 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
             continue;
         };
         let rel = clean(Path::new(path));
+        if s.is_index_deleted() {
+            snap.staged_gone.insert(rel.clone());
+        }
         if status != Status::Ignored {
             snap.changed += 1;
             for dir in rel.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
@@ -357,11 +379,25 @@ pub fn export(root: &Path, id: &str, rel: &Path, dest: &Path) -> Result<()> {
     failed.map_or(walked.map_err(Into::into), Err)
 }
 
+/// Writes `rel` as Git has it staged, which is what `git restore` goes back to.
+pub fn export_staged(root: &Path, rel: &Path, dest: &Path) -> Result<()> {
+    let repo = open(root)?;
+    let entry = repo
+        .index()?
+        .get_path(rel, 0)
+        .ok_or_else(|| Error::Refused(format!("{} has nothing to go back to", rel.display())))?;
+    write_blob(&repo, entry.id, entry.mode as i32, dest)
+}
+
 fn write_blob(repo: &Repository, id: Oid, mode: i32, dest: &Path) -> Result<()> {
     let blob = repo.find_blob(id)?;
     if mode == 0o120000 {
         // A link from history could point anywhere, so write what it says instead.
         return Err(Error::Refused("restoring symbolic links is not supported".into()));
+    }
+    if blob.content().starts_with(b"version https://git-lfs.github.com/spec/") {
+        let what = dest.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Error::Refused(format!("{what} is stored in Git LFS, which is not supported")));
     }
     std::fs::write(dest, blob.content()).at(dest)?;
     #[cfg(unix)]

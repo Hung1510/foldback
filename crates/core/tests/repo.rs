@@ -195,3 +195,98 @@ fn search_respects_gitignore() {
     assert_eq!((hits.len(), hits[0].line), (1, 1));
     assert_eq!(search::fuzzy(&files, "smrs", 5)[0].replace('\\', "/"), "src/main.rs");
 }
+
+#[test]
+fn discarding_can_be_undone_and_spares_untracked_files() {
+    let b = Bench::new();
+    b.write("src/a.rs", "a");
+    b.write("src/gone/b.rs", "b");
+    b.write("src/fine.rs", "f");
+    b.commit("first");
+    b.write("src/a.rs", "hours of work");
+    b.write("src/new.rs", "untracked");
+    fs::remove_dir_all(b.root().join("src/gone")).unwrap();
+    let j = b.journal();
+    let read = |rel: &str| fs::read_to_string(b.root().join(rel)).unwrap();
+
+    actions::discard(&j, &b.root(), &[b.root().join("src")], &Progress::default()).unwrap();
+    assert_eq!((read("src/a.rs"), read("src/gone/b.rs")), ("a".into(), "b".into()));
+    assert_eq!(read("src/new.rs"), "untracked");
+    assert_eq!(git::snapshot(&b.root()).unwrap().changed, 1);
+
+    j.undo(None, false).unwrap();
+    assert_eq!(read("src/a.rs"), "hours of work");
+    assert!(!b.root().join("src/gone").exists());
+    let nothing = actions::discard(&j, &b.root(), &[b.root().join("src/fine.rs")], &Progress::default());
+    assert!(nothing.is_err());
+}
+
+#[test]
+fn discarding_goes_back_to_what_is_staged() {
+    let b = Bench::new();
+    b.write("f", "committed");
+    b.commit("first");
+    b.write("f", "staged");
+    let mut index = b.repo.index().unwrap();
+    index.add_path(Path::new("f")).unwrap();
+    index.write().unwrap();
+    b.write("f", "later");
+    actions::discard(&b.journal(), &b.root(), &[b.root()], &Progress::default()).unwrap();
+    assert_eq!(fs::read_to_string(b.root().join("f")).unwrap(), "staged");
+}
+
+#[test]
+fn lfs_pointers_are_not_written_over_real_files() {
+    let b = Bench::new();
+    b.write("big.bin", "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n");
+    b.commit("first");
+    b.write("big.bin", "the real content");
+    let j = b.journal();
+    assert!(actions::discard(&j, &b.root(), &[b.root()], &Progress::default()).is_err());
+    assert_eq!(fs::read_to_string(b.root().join("big.bin")).unwrap(), "the real content");
+    // A plan that never ran leaves nothing behind.
+    assert!(!b.dir.path().join("data/vault/op-1").exists());
+}
+
+#[test]
+fn compares_disk_and_past_in_any_mix() {
+    use foldback_core::compare::{Side, Verdict::*, compare};
+    let b = Bench::new();
+    b.write("same", "s");
+    b.write("text", "a\nb\n");
+    b.write("edited", "1");
+    b.write("removed", "r");
+    b.write("dir/deep/x", "1");
+    b.write(".gitignore", "out/\n");
+    let first = b.commit("first");
+    b.write("text", "a\r\nb\r\n");
+    b.write("edited", "2");
+    b.write("added", "n");
+    b.write("dir/out/junk", "ignored");
+    fs::remove_file(b.root().join("removed")).unwrap();
+    let past = |id: &str| Side::Past { root: b.root(), id: id.into(), rel: "".into() };
+    let disk = Side::Disk(b.root());
+
+    let v = compare(&past(&first), &disk, &|| true).unwrap();
+    let got = |n: &str| v[n];
+    assert_eq!([got("same"), got("text"), got("dir")], [Same; 3]);
+    assert_eq!([got("edited"), got("removed"), got("added")], [Differs, Left, Right]);
+    assert!(!v.contains_key(".git"));
+
+    b.write("dir/deep/x", "2");
+    assert_eq!(compare(&past(&first), &disk, &|| true).unwrap()["dir"], Differs);
+    let second = b.commit("second");
+    let v = compare(&past(&first), &past(&second), &|| true).unwrap();
+    assert_eq!((v["dir"], v["same"], v["removed"]), (Differs, Same, Left));
+
+    let copy = b.dir.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    let j = b.journal();
+    let rels = ["dir".into(), "removed".into()];
+    actions::copy_from_past(&j, &b.root(), &first, &rels, &copy, Default::default(), &Progress::default()).unwrap();
+    assert_eq!(fs::read_to_string(copy.join("dir/deep/x")).unwrap(), "1");
+    let v = compare(&past(&first), &Side::Disk(copy.clone()), &|| true).unwrap();
+    assert_eq!((v["dir"], v["removed"], v["same"]), (Same, Same, Left));
+    j.undo(None, false).unwrap();
+    assert_eq!(fs::read_dir(copy).unwrap().count(), 0);
+}

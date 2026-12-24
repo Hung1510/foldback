@@ -1,6 +1,8 @@
 //! Everything Foldback does to a disk or a repository, with no UI in it.
 
 pub mod actions;
+pub mod archive;
+pub mod compare;
 pub mod git;
 pub mod journal;
 pub mod listing;
@@ -9,6 +11,7 @@ pub mod paths;
 pub mod reclaim;
 pub mod rename;
 pub mod search;
+pub mod size;
 pub mod vault;
 
 use std::path::PathBuf;

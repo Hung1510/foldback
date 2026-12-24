@@ -56,7 +56,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.cancel.load(Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
     }
 }

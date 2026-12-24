@@ -24,6 +24,9 @@ pub enum Kind {
     NewFolder,
     NewFile,
     Restore,
+    Discard,
+    Extract,
+    Compress,
     /// Build output that was deleted for good. Logged, never undoable.
     Reclaim,
 }
@@ -122,6 +125,7 @@ pub struct Slots<'a> {
     home: &'a Path,
     id: u64,
     next: usize,
+    given: Vec<PathBuf>,
 }
 
 impl Slots<'_> {
@@ -130,7 +134,18 @@ impl Slots<'_> {
             self.next += 1;
             let slot = vault::slot(self.home, path, &format!("op-{}", self.id), self.next)?;
             if !ops::exists(&slot) {
+                self.given.push(slot.clone());
                 return Ok(slot);
+            }
+        }
+    }
+
+    /// Clears what a plan that never ran had prepared. Nothing of the user's is in there yet.
+    fn abandon(self) {
+        for slot in &self.given {
+            if let Some(dir) = slot.parent() {
+                let _ = ops::remove(dir);
+                let _ = dir.parent().map(std::fs::remove_dir);
             }
         }
     }
@@ -293,11 +308,18 @@ impl Journal {
     ) -> Result<u64> {
         let mut w = self.lock()?;
         let id = self.replay()?.0.last().map_or(1, |o| o.id + 1);
-        let steps = plan(&mut Slots { home: &self.home, id, next: 0 })?;
-        if steps.is_empty() {
-            return Err(Error::Refused("nothing to do".into()));
-        }
-        ops::preflight(&steps)?;
+        let mut slots = Slots { home: &self.home, id, next: 0, given: vec![] };
+        let planned = plan(&mut slots).and_then(|steps| match steps.is_empty() {
+            true => Err(Error::Refused("nothing to do".into())),
+            false => ops::preflight(&steps).map(|()| steps),
+        });
+        let steps = match planned {
+            Ok(steps) => steps,
+            Err(e) => {
+                slots.abandon();
+                return Err(e);
+            }
+        };
         w.put(&Line::Op { id, at: now(), kind, title: title.into(), by: self.by.clone() })?;
         self.run(&mut w, id, Way::Do, steps, 0, progress)?;
         Ok(id)
@@ -397,7 +419,7 @@ impl Journal {
     }
 
     fn reverse(&self, id: u64, steps: &[Step]) -> Result<Vec<Step>> {
-        let mut slots = Slots { home: &self.home, id, next: steps.len() };
+        let mut slots = Slots { home: &self.home, id, next: steps.len(), given: vec![] };
         steps.iter().rev().map(|s| ops::inverse(s, &mut |p| slots.take(p))).collect()
     }
 
