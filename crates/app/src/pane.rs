@@ -3,7 +3,8 @@
 use crate::{
     app::Cmd,
     theme::{ROW, Theme, body, bold, mono, solid},
-    work::{Latest, Row},
+    thumbs::Thumbs,
+    work::{Latest, Row, Worker},
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Pos2, Rect, ScrollArea, Sense, Stroke,
@@ -11,12 +12,15 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use foldback_core::{
+    archive,
+    compare::{Side, Verdict},
     git::{Commit, Ref, RefKind, Since, Snapshot, Status, system_time},
     listing::{self, Kind, SortKey, extension},
     paths::{CopyAs, human_size},
 };
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -47,6 +51,9 @@ pub struct Tab {
     pub commits_for: Option<(PathBuf, String)>,
     /// Stops a long walk through history when the tab moves on.
     pub walk: Latest,
+    pub sizing: Latest,
+    /// Items per line, 1 in the list view.
+    pub columns: usize,
     pub reveal: bool,
     pub select_next: Vec<String>,
 }
@@ -73,6 +80,8 @@ impl Tab {
             refs: vec![],
             commits_for: None,
             walk: Latest::default(),
+            sizing: Latest::default(),
+            columns: 1,
             reveal: false,
             select_next: vec![],
         }
@@ -163,6 +172,18 @@ impl Tab {
         same.or_else(|| self.commits.iter().position(|c| c.at <= past.at))
     }
 
+    /// This folder at this moment, for comparing.
+    pub fn side(&self) -> Side {
+        match (&self.past, &self.repo) {
+            (Some(c), Some(root)) => Side::Past {
+                root: root.clone(),
+                id: c.id.clone(),
+                rel: self.dir.strip_prefix(root).unwrap_or(Path::new("")).into(),
+            },
+            _ => Side::Disk(self.dir.clone()),
+        }
+    }
+
     pub fn title(&self) -> String {
         name_of(&self.dir)
     }
@@ -201,6 +222,11 @@ pub struct Shared<'a> {
     pub sort: SortKey,
     pub descending: bool,
     pub cut: &'a [PathBuf],
+    /// Set while comparing: this pane is the first or second side.
+    pub verdicts: Option<&'a BTreeMap<String, Verdict>>,
+    pub grid: bool,
+    pub thumbs: &'a RefCell<Thumbs>,
+    pub worker: &'a Worker,
 }
 
 /// Files being dragged between panes and folders.
@@ -574,7 +600,7 @@ impl Pane {
         let past = tab.past.is_some();
         let accent = t.accent(past);
         let width = ui.available_width();
-        let cols = Cols::fit(width, past);
+        let cols = Cols::fit(width, past || s.verdicts.is_some());
         let (head, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
         for (key, title, from, to) in [
             (SortKey::Name, "Name", head.left() + 14.0, head.right() - cols.after_name()),
@@ -584,7 +610,18 @@ impl Pane {
                 head.right() - cols.modified - cols.size - 10.0,
                 head.right() - cols.modified - 10.0,
             ),
-            (SortKey::Modified, if past { "" } else { "Modified" }, head.right() - cols.modified, head.right() - 12.0),
+            (
+                SortKey::Modified,
+                if s.verdicts.is_some() {
+                    "Compared"
+                } else if past {
+                    ""
+                } else {
+                    "Modified"
+                },
+                head.right() - cols.modified,
+                head.right() - 12.0,
+            ),
         ] {
             if to - from < 30.0 || title.is_empty() {
                 continue;
@@ -631,13 +668,16 @@ impl Pane {
             ui.painter().galley(at, g, t.dim);
         }
 
-        let mut area = ScrollArea::vertical().id_salt(("rows", tab.id)).auto_shrink(false);
+        let columns = if s.grid { ((width - 12.0) / CELL.x).floor().max(1.0) as usize } else { 1 };
+        let line = if s.grid { CELL.y } else { ROW };
+        tab.columns = columns;
+        let mut area = ScrollArea::vertical().id_salt(("rows", tab.id, s.grid)).auto_shrink(false);
         if std::mem::take(&mut tab.reveal)
             && let Some(at) = tab.position(&tab.cursor)
         {
             let id = Id::unique(("offset", tab.id));
             let (old, view): (f32, f32) = ui.data(|d| d.get_temp(id)).unwrap_or((0.0, body_rect.height()));
-            let (top, bottom) = (at as f32 * ROW, (at + 1) as f32 * ROW);
+            let (top, bottom) = ((at / columns) as f32 * line, (at / columns + 1) as f32 * line);
             let new = if top < old {
                 top
             } else if bottom > old + view {
@@ -650,9 +690,17 @@ impl Pane {
             }
         }
         let shown = tab.shown.clone();
-        let scrolled = area.show_rows(ui, ROW, shown.len(), |ui, range| {
-            for at in range {
-                self.row(ui, s, &cols, at, shown[at], accent, out);
+        let scrolled = area.show_rows(ui, line, shown.len().div_ceil(columns), |ui, range| {
+            for n in range {
+                if !s.grid {
+                    self.row(ui, s, &cols, n, shown[n], accent, out);
+                    continue;
+                }
+                let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), line), Sense::hover());
+                for (at, &index) in shown.iter().enumerate().skip(n * columns).take(columns) {
+                    let min = strip.min + vec2(6.0 + (at % columns) as f32 * CELL.x, 0.0);
+                    self.cell(ui, s, Rect::from_min_size(min, CELL), at, index, accent, out);
+                }
             }
         });
         let seen = (scrolled.state.clamped_offset().y, scrolled.inner_rect.height());
@@ -726,12 +774,19 @@ impl Pane {
             let (c, _, _) = t.status(status.unwrap_or(Status::Modified));
             ui.painter().text(pos2(name_end + 10.0, mid), Align2::CENTER_CENTER, mark, mono(12.0), c);
         }
-        if cols.size > 0.0 && e.kind == Kind::File {
+        if cols.size > 0.0 && (e.kind == Kind::File || e.size > 0) {
             let x = rect.right() - cols.modified - 10.0;
             ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, human_size(e.size), body(12.5), t.dim);
         }
         if cols.modified > 0.0 {
+            let verdict = s.verdicts.and_then(|v| v.get(&e.name));
             let (text, c) = match (row.since, e.modified) {
+                _ if s.verdicts.is_some() => match verdict {
+                    Some(Verdict::Same) => ("same".into(), t.faint),
+                    Some(Verdict::Differs) => ("differs".into(), t.blue),
+                    Some(Verdict::Left | Verdict::Right) => ("only here".into(), t.green),
+                    None => (String::new(), t.dim),
+                },
                 (Some(Since::Gone), _) => ("gone now".into(), t.red),
                 (Some(Since::Changed), _) => ("changed since".into(), t.past),
                 (Some(Since::Same), _) => ("same today".into(), t.faint),
@@ -741,6 +796,29 @@ impl Pane {
             ui.painter().text(pos2(rect.right() - 14.0, mid), Align2::RIGHT_CENTER, text, body(12.5), c);
         }
 
+        self.react(ui, s, at, &row, &resp, drop, out);
+        if !tip.is_empty()
+            && ui.rect_contains_pointer(Rect::from_center_size(pos2(name_end + 10.0, mid), vec2(20.0, ROW)))
+        {
+            resp.show_tooltip_text(tip);
+        }
+    }
+
+    /// Selection, opening, dragging and the menu, the same for rows and cells.
+    #[allow(clippy::too_many_arguments)]
+    fn react(
+        &mut self,
+        ui: &Ui,
+        s: &Shared,
+        at: usize,
+        row: &Row,
+        resp: &egui::Response,
+        drop: bool,
+        out: &mut Vec<Cmd>,
+    ) {
+        let e = &row.entry;
+        let tab = &mut self.tabs[self.active];
+        let picked = tab.selected.contains(&e.name);
         let mods = ui.input(|i| i.modifiers);
         if resp.clicked() || (resp.drag_started() || resp.secondary_clicked()) && !picked {
             if mods.command {
@@ -767,16 +845,84 @@ impl Pane {
                 out.push(Cmd::Drop { paths: d.0.clone(), dest: e.path.clone(), copy: mods.command });
             }
         }
+        // Only the menu needs this, and it walks every change in the repository.
+        let edited = resp.context_menu_opened()
+            && s.snap.as_ref().is_some_and(|g| {
+                matches!(
+                    g.status(&e.path),
+                    Some(Status::Modified | Status::Deleted | Status::Staged | Status::Conflicted)
+                ) && !g.edited(&e.path).is_empty()
+            });
         let in_past = tab.past.is_some();
         let in_repo = tab.repo.is_some();
-        resp.context_menu(|ui| row_menu(ui, &t, &row, s.index, in_past, in_repo, out));
-        if !tip.is_empty()
-            && ui.rect_contains_pointer(Rect::from_center_size(pos2(name_end + 10.0, mid), vec2(20.0, ROW)))
-        {
-            resp.show_tooltip_text(tip);
+        resp.context_menu(|ui| row_menu(ui, s, row, in_past, in_repo, edited, out));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cell(
+        &mut self,
+        ui: &mut Ui,
+        s: &Shared,
+        rect: Rect,
+        at: usize,
+        index: usize,
+        accent: Color32,
+        out: &mut Vec<Cmd>,
+    ) {
+        let t = s.t;
+        let tab = &self.tabs[self.active];
+        let row = tab.rows[index].clone();
+        let e = &row.entry;
+        let resp = ui.interact(rect, Id::unique(("cell", tab.id, &e.name)), Sense::click_and_drag());
+        let past = tab.past.is_some();
+        let drop = e.enterable && !past && resp.dnd_hover_payload::<Dragged>().is_some_and(|d| !d.0.contains(&e.path));
+        let inner = rect.shrink(3.0);
+        if tab.selected.contains(&e.name) {
+            ui.painter().rect_filled(inner, 8.0, t.tint(accent, if s.focused { 0.24 } else { 0.12 }));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(inner, 8.0, t.hover);
         }
+        if s.focused && tab.cursor.as_ref() == Some(&e.name) || drop {
+            ui.painter().rect_stroke(inner, 8.0, Stroke::new(1.0, accent.gamma_multiply(0.7)), StrokeKind::Inside);
+        }
+        let status = if past { None } else { s.snap.as_ref().and_then(|g| g.status(&e.path)) };
+        let ignored = status == Some(Status::Ignored);
+        let frame = Rect::from_min_size(inner.min + vec2(8.0, 8.0), vec2(inner.width() - 16.0, 84.0));
+        match if past { None } else { s.thumbs.borrow_mut().get(e, s.worker) } {
+            Some(tex) => {
+                let size = tex.resolution_vec2();
+                let fit = size * (frame.width() / size.x).min(frame.height() / size.y).min(1.0);
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(tex.id(), Rect::from_center_size(frame.center(), fit), uv, Color32::WHITE);
+            }
+            None => {
+                let (g, mut font, ink) = file_icon(&t, e, accent, ignored);
+                font.size = if e.enterable { 60.0 } else { 50.0 };
+                ui.painter().text(frame.center(), Align2::CENTER_CENTER, g, font, ink);
+            }
+        }
+        let verdict = s.verdicts.and_then(|v| v.get(&e.name));
+        let ink = match (row.since, status, verdict) {
+            (Some(Since::Gone), ..) => t.red,
+            (_, _, Some(Verdict::Differs)) => t.blue,
+            (_, _, Some(Verdict::Left | Verdict::Right)) => t.green,
+            (_, Some(st), _) if e.kind != Kind::Dir || ignored => t.status(st).0,
+            _ => t.text,
+        };
+        let ink = if s.cut.contains(&e.path) { ink.gamma_multiply(0.5) } else { ink };
+        let mut job = LayoutJob::simple(e.name.clone(), body(12.5), ink, inner.width() - 10.0);
+        job.halign = Align::Center;
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(inner.center().x, frame.bottom() + 6.0), g, ink);
+        self.react(ui, s, at, &row, &resp, drop, out);
+        let name = e.name.clone();
+        resp.on_hover_text(name);
     }
 }
+
+const CELL: Vec2 = vec2(128.0, 138.0);
 
 struct Cols {
     size: f32,
@@ -830,7 +976,8 @@ fn file_icon(t: &Theme, e: &listing::Entry, accent: Color32, ignored: bool) -> (
     (g, body(17.0), if ignored { t.faint } else { c })
 }
 
-fn row_menu(ui: &mut Ui, t: &Theme, row: &Row, pane: usize, past: bool, in_repo: bool, out: &mut Vec<Cmd>) {
+fn row_menu(ui: &mut Ui, s: &Shared, row: &Row, past: bool, in_repo: bool, edited: bool, out: &mut Vec<Cmd>) {
+    let (t, pane) = (&s.t, s.index);
     ui.set_min_width(210.0);
     let e = &row.entry;
     let mut item = |ui: &mut Ui, text: &str, keys: &str, cmd: Cmd| {
@@ -847,6 +994,9 @@ fn row_menu(ui: &mut Ui, t: &Theme, row: &Row, pane: usize, past: bool, in_repo:
         if e.enterable {
             item(ui, "Open", "Enter", Cmd::Open(pane, e.name.clone()));
         }
+        if s.dual {
+            item(ui, "Copy to other pane", "F6", Cmd::ToOther);
+        }
         ui.separator();
         item(ui, "Copy path from repository root", "", Cmd::CopyAs(CopyAs::Repo));
         return;
@@ -860,6 +1010,9 @@ fn row_menu(ui: &mut Ui, t: &Theme, row: &Row, pane: usize, past: bool, in_repo:
     ui.separator();
     item(ui, "Cut", "Ctrl+X", Cmd::Cut);
     item(ui, "Copy", "Ctrl+C", Cmd::Copy);
+    if s.dual {
+        item(ui, "Copy to other pane", "F6", Cmd::ToOther);
+    }
     ui.menu_button("Copy path as", |ui| {
         for (how, label) in CopyAs::ALL {
             let fits = match how {
@@ -884,6 +1037,14 @@ fn row_menu(ui: &mut Ui, t: &Theme, row: &Row, pane: usize, past: bool, in_repo:
             ui.close();
         }
     };
+    ui.separator();
+    if archive::stem(&e.name).is_some() && !e.enterable {
+        item(ui, "Extract here".into(), "", Cmd::Extract);
+    }
+    item(ui, "Compress to zip".into(), "", Cmd::Compress);
+    if edited {
+        item(ui, "Discard changes".into(), "", Cmd::Discard);
+    }
     ui.separator();
     item(ui, "Rename".into(), "F2", Cmd::Rename);
     item(ui, egui::RichText::new("Delete").color(t.red), "Del", Cmd::Trash);

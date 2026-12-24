@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod clip;
 mod code;
 mod config;
 mod inspector;
 mod overlay;
 mod pane;
 mod theme;
+mod thumbs;
 mod views;
 mod work;
 

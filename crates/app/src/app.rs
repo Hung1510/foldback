@@ -1,11 +1,13 @@
 //! State, commands and the main layout. Views push `Cmd`s; `run` is the only place that acts on them.
 
 use crate::{
+    clip,
     config::{Config, Look},
-    inspector::Inspector,
-    overlay::{self, Bulk, Mode, NameBox, NameFor, Overlay, Palette},
+    inspector::{Inspector, Page},
+    overlay::{self, Bulk, Mode, NameBox, NameFor, Overlay, Palette, Past},
     pane::{Pane, Shared, Spot, Tab, clipped, glyph, name_of, right_aligned},
     theme::{self, DARK, LIGHT, Theme, body, bold, solid},
+    thumbs::Thumbs,
     views::{self, Tools, View},
     work::{Done, Failure, Latest, Msg, Row, Worker},
 };
@@ -13,18 +15,20 @@ use eframe::egui::{self, Align2, Event, Id, Key, Modifiers, Rect, RichText, Sens
 use egui_phosphor::regular as icon;
 use foldback_core::{
     Error, actions,
+    compare::{Side, Verdict, compare},
     git::{self, Commit, Snapshot},
     journal::{Journal, Op},
-    listing::{self, SortKey},
+    listing::{self, Kind, SortKey},
     ops::{self, Clash, Progress},
     paths::{self, CopyAs, human_size},
     reclaim,
     rename::Plan,
-    search,
+    search, size,
 };
 use notify::Watcher;
 use std::{
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -62,6 +66,14 @@ pub enum Cmd {
     ToggleHidden,
     ToggleDual,
     ToggleInspector,
+    ToggleGrid,
+    ToggleSizes,
+    Compare,
+    PickDifferences,
+    ToOther,
+    Extract,
+    Compress,
+    Discard,
     Look(Look),
     View(View),
     Palette(Mode),
@@ -77,6 +89,7 @@ pub enum Cmd {
         paths: Vec<PathBuf>,
         dest: PathBuf,
         moving: bool,
+        past: Past,
         clash: Clash,
     },
     Trash,
@@ -124,6 +137,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
         ("New tab", "Ctrl+T", Cmd::NewTab),
         ("Close tab", "Ctrl+W", Cmd::CloseThisTab),
         ("Two panes", "Ctrl+D", Cmd::ToggleDual),
+        ("Compare the two panes", "Ctrl+Shift+D", Cmd::Compare),
+        ("Select what differs", "", Cmd::PickDifferences),
+        ("Copy selection to the other pane", "F6", Cmd::ToOther),
+        ("Discard changes in selection", "", Cmd::Discard),
+        ("Extract archive", "", Cmd::Extract),
+        ("Compress selection to zip", "", Cmd::Compress),
+        ("Grid or list", "Ctrl+G", Cmd::ToggleGrid),
+        ("Show or hide folder sizes", "", Cmd::ToggleSizes),
         ("Show or hide the inspector", "Space", Cmd::ToggleInspector),
         ("Show or hide hidden files", "Ctrl+H", Cmd::ToggleHidden),
         ("Sort by name", "", Cmd::Sort(SortKey::Name)),
@@ -170,7 +191,15 @@ pub struct App {
     ops: Vec<Op>,
     toast: Option<Toast>,
     busy: Vec<Busy>,
-    clipboard: Option<(Vec<PathBuf>, bool)>,
+    clipboard: Option<clip::Files>,
+    /// When Ctrl was last down, and whether egui already reported the current Ctrl+V.
+    ctrl: (Option<Instant>, bool),
+    comparing: bool,
+    compare_run: Latest,
+    compared: Option<(Side, Side)>,
+    verdicts: BTreeMap<String, Verdict>,
+    sizes: HashMap<PathBuf, u64>,
+    thumbs: RefCell<Thumbs>,
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
     dirty: Option<(Instant, HashSet<PathBuf>)>,
@@ -221,6 +250,13 @@ impl App {
             toast: None,
             busy: vec![],
             clipboard: None,
+            ctrl: (None, false),
+            comparing: false,
+            compare_run: Latest::default(),
+            compared: None,
+            verdicts: BTreeMap::new(),
+            sizes: HashMap::new(),
+            thumbs: RefCell::default(),
             watcher,
             watched: HashSet::new(),
             dirty: None,
@@ -291,6 +327,72 @@ impl App {
             Msg::Listed { tab: id, ticket, rows, repo: git::root_of(&dir) }
         });
         self.watch();
+    }
+
+    /// Puts known folder sizes into the rows, and sorts again if they decide the order.
+    fn apply_sizes(&mut self, pane: usize) {
+        if !self.cfg.folder_sizes {
+            return;
+        }
+        let tab = self.panes[pane].tab_mut();
+        let mut news = false;
+        for row in tab.rows.iter_mut().filter(|r| r.since.is_none() && r.entry.kind == Kind::Dir) {
+            if let Some(&bytes) = self.sizes.get(&row.entry.path) {
+                news |= row.entry.size != bytes;
+                row.entry.size = bytes;
+            }
+        }
+        if news && self.cfg.sort == SortKey::Size {
+            self.arrange(pane);
+        }
+    }
+
+    fn measure(&mut self, pane: usize) {
+        self.apply_sizes(pane);
+        let tab = self.panes[pane].tab();
+        if !self.cfg.folder_sizes || tab.past.is_some() {
+            return;
+        }
+        let missing: Vec<PathBuf> = tab
+            .rows
+            .iter()
+            .filter(|r| r.entry.kind == Kind::Dir && !self.sizes.contains_key(&r.entry.path))
+            .map(|r| r.entry.path.clone())
+            .collect();
+        let run = tab.sizing.clone();
+        let ticket = run.next();
+        let (tx, ctx) = self.w.sender();
+        std::thread::spawn(move || {
+            for path in missing {
+                let bytes = size::of(&path, &|| run.is(ticket));
+                if !run.is(ticket) {
+                    return;
+                }
+                let _ = tx.send(Msg::Size { path, bytes });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Starts a comparison whenever what the panes show has changed.
+    fn check_compare(&mut self) {
+        if self.panes.len() != 2 {
+            self.comparing = false;
+        }
+        if !self.comparing || self.panes.iter().any(|p| p.tab().loading) {
+            return;
+        }
+        let sides = (self.panes[0].tab().side(), self.panes[1].tab().side());
+        if self.compared.as_ref() == Some(&sides) {
+            return;
+        }
+        self.compared = Some(sides.clone());
+        let run = self.compare_run.clone();
+        let ticket = run.next();
+        self.w.spawn(move || {
+            let verdicts = compare(&sides.0, &sides.1, &|| run.is(ticket)).unwrap_or_default();
+            Msg::Compared { ticket, verdicts }
+        });
     }
 
     fn snapshot(&mut self, root: PathBuf) {
@@ -377,6 +479,19 @@ impl App {
                         }
                     }
                     self.watch();
+                    self.compared = None;
+                    self.measure(pane);
+                }
+                Msg::Thumb { key, image } => self.thumbs.get_mut().accept(ctx, key, image),
+                Msg::Size { path, bytes } => {
+                    self.sizes.insert(path, bytes);
+                    (0..self.panes.len()).for_each(|p| self.apply_sizes(p));
+                }
+                Msg::Compared { ticket, verdicts } => {
+                    if self.compare_run.is(ticket) {
+                        self.verdicts = verdicts;
+                        self.inspector.round += 1;
+                    }
                 }
                 Msg::Snapshot { root, snap } => {
                     if self.snapping.remove(&root) == Some(true) {
@@ -443,6 +558,9 @@ impl App {
     }
 
     fn disk_changed(&mut self, paths: &HashSet<PathBuf>) {
+        for p in paths.iter().flat_map(|p| p.ancestors()) {
+            self.sizes.remove(p);
+        }
         for i in 0..self.panes.len() {
             let tab = self.panes[i].tab();
             let (dir, repo) = (tab.dir.clone(), tab.repo.clone());
@@ -459,6 +577,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.sizes.clear();
         for i in 0..self.panes.len() {
             self.load(i);
             if let Some(root) = self.panes[i].tab().repo.clone() {
@@ -487,6 +606,7 @@ impl App {
             tab.forward.clear();
         }
         if from.0 != to.0 {
+            self.thumbs.get_mut().leave();
             (tab.rows, tab.shown) = (vec![], vec![]);
             tab.selected.clear();
             tab.filter.clear();
@@ -582,7 +702,7 @@ impl App {
         }
     }
 
-    fn transfer(&mut self, paths: Vec<PathBuf>, dest: PathBuf, moving: bool, clash: Clash) {
+    fn transfer(&mut self, paths: Vec<PathBuf>, dest: PathBuf, moving: bool, past: Past, clash: Clash) {
         // Dropping something where it already is means nothing.
         if moving && paths.iter().all(|p| p.parent() == Some(&dest)) {
             return;
@@ -590,18 +710,24 @@ impl App {
         if clash == Clash::Refuse {
             let taken: Vec<String> = paths
                 .iter()
-                .filter(|p| p.parent() != Some(&dest))
+                .filter(|p| past.is_some() || p.parent() != Some(&dest))
                 .filter_map(|p| p.file_name())
                 .filter(|n| ops::exists(&dest.join(n)))
                 .map(|n| n.to_string_lossy().into_owned())
                 .collect();
             if !taken.is_empty() {
-                self.overlay = Some(Overlay::Clash { paths, dest, moving, taken });
+                self.overlay = Some(Overlay::Clash { paths, dest, moving, past, taken });
                 return;
             }
         }
         self.select_after(&dest, paths.iter().map(|p| name_of(p)).collect());
         let label = if moving { "Moving" } else { "Copying" };
+        if let Some((root, id)) = past {
+            let rels: Vec<PathBuf> = paths.iter().filter_map(|p| p.strip_prefix(&root).ok()).map(Into::into).collect();
+            return self.op(label, move |j, p| {
+                actions::copy_from_past(j, &root, &id, &rels, &dest, clash, p).map(Done::Op).map_err(fail)
+            });
+        }
         self.op(label, move |j, p| {
             let act = if moving { actions::move_to } else { actions::copy };
             act(j, &paths, &dest, clash, p).map(Done::Op).map_err(fail)
@@ -651,7 +777,20 @@ impl App {
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
         let here = self.tab().dir.clone();
         let in_past = self.tab().past.is_some();
-        if in_past && matches!(cmd, Cmd::Trash | Cmd::Cut | Cmd::Copy | Cmd::Paste(_) | Cmd::Rename | Cmd::NewItem(_)) {
+        if in_past
+            && matches!(
+                cmd,
+                Cmd::Trash
+                    | Cmd::Cut
+                    | Cmd::Copy
+                    | Cmd::Paste(_)
+                    | Cmd::Rename
+                    | Cmd::NewItem(_)
+                    | Cmd::Extract
+                    | Cmd::Compress
+                    | Cmd::Discard
+            )
+        {
             return self.say(
                 "The past is read-only. Press Ctrl+R to restore the selection, or Esc to come back",
                 false,
@@ -770,27 +909,40 @@ impl App {
             Cmd::Cut | Cmd::Copy => {
                 let paths = self.tab().paths();
                 if !paths.is_empty() {
-                    ctx.copy_text(lines(&paths));
-                    self.clipboard = Some((paths, matches!(cmd, Cmd::Cut)));
+                    let files = (paths, matches!(cmd, Cmd::Cut));
+                    #[cfg(windows)]
+                    if let Err(e) = clip::put(&files) {
+                        self.say(format!("The clipboard is in use by another program: {e}"), true, None);
+                    }
+                    #[cfg(not(windows))]
+                    ctx.copy_text(lines(&files.0));
+                    self.clipboard = Some(files);
                 }
             }
             Cmd::Paste(text) => {
+                if let Some((paths, moving)) = clip::get() {
+                    if moving {
+                        clip::clear();
+                    }
+                    self.clipboard = None;
+                    return self.transfer(paths, here, moving, None, Clash::Refuse);
+                }
                 let ours =
                     self.clipboard.clone().filter(|(p, _)| text.is_empty() || lines(p) == text.replace("\r\n", "\n"));
                 if let Some((paths, moving)) = ours {
                     if moving {
                         self.clipboard = None;
                     }
-                    return self.transfer(paths, here, moving, Clash::Refuse);
+                    return self.transfer(paths, here, moving, None, Clash::Refuse);
                 }
                 // Paths copied from a terminal or editor paste as files too.
                 let paths: Vec<PathBuf> = text.lines().map(|l| l.trim().trim_matches('"').into()).collect();
                 if !paths.is_empty() && paths.iter().all(|p: &PathBuf| p.is_absolute() && ops::exists(p)) {
-                    self.transfer(paths, here, false, Clash::Refuse);
+                    self.transfer(paths, here, false, None, Clash::Refuse);
                 }
             }
-            Cmd::Drop { paths, dest, copy } => self.transfer(paths, dest, !copy, Clash::Refuse),
-            Cmd::Transfer { paths, dest, moving, clash } => self.transfer(paths, dest, moving, clash),
+            Cmd::Drop { paths, dest, copy } => self.transfer(paths, dest, !copy, None, Clash::Refuse),
+            Cmd::Transfer { paths, dest, moving, past, clash } => self.transfer(paths, dest, moving, past, clash),
             Cmd::Trash => {
                 let paths = self.tab().paths();
                 if !paths.is_empty() {
@@ -837,6 +989,44 @@ impl App {
                 self.op("Creating", move |j, _| actions::create(j, &path, folder).map(Done::Op).map_err(fail));
             }
             Cmd::Restore => self.restore(),
+            Cmd::ToggleGrid => {
+                self.cfg.grid = !self.cfg.grid;
+                self.tab_mut().reveal = true;
+            }
+            Cmd::ToggleSizes => {
+                self.cfg.folder_sizes = !self.cfg.folder_sizes;
+                self.refresh();
+            }
+            Cmd::Compare => self.toggle_compare(ctx),
+            Cmd::PickDifferences => {
+                if !self.comparing {
+                    return self.say("Compare two panes first, with Ctrl+Shift+D", false, None);
+                }
+                let differ = |n: &String| self.verdicts.get(n).is_some_and(|v| *v != Verdict::Same);
+                let tab = self.panes[self.active].tab_mut();
+                tab.selected =
+                    tab.shown.iter().map(|&i| tab.rows[i].entry.name.clone()).filter(|n| differ(n)).collect();
+            }
+            Cmd::ToOther => self.copy_to_other(),
+            Cmd::Extract => {
+                let paths = self.tab().paths();
+                let [file] = &paths[..] else { return self.say("Select one archive to extract", false, None) };
+                let file = file.clone();
+                self.op("Extracting", move |j, p| actions::extract(j, &file, p).map(Done::Op).map_err(fail));
+            }
+            Cmd::Compress => {
+                let paths = self.tab().paths();
+                if !paths.is_empty() {
+                    self.op("Compressing", move |j, p| actions::compress(j, &paths, p).map(Done::Op).map_err(fail));
+                }
+            }
+            Cmd::Discard => {
+                let paths = self.tab().paths();
+                let Some(root) = self.tab().repo.clone() else {
+                    return self.say("This folder is not in a Git repository", false, None);
+                };
+                self.op("Discarding", move |j, p| actions::discard(j, &root, &paths, p).map(Done::Op).map_err(fail));
+            }
             Cmd::Undo => self.undo(None, false),
             Cmd::UndoId(id, force) => self.undo(Some(id), force),
             Cmd::Redo => self.op("Redoing", |j, _| j.redo().map(|o| Done::Redid(o.title)).map_err(fail)),
@@ -884,6 +1074,38 @@ impl App {
             }
             Cmd::Unpin(p) => self.cfg.pins.retain(|x| *x != p),
         }
+    }
+
+    fn toggle_compare(&mut self, ctx: &egui::Context) {
+        self.comparing = !self.comparing;
+        if !self.comparing {
+            self.inspector.page = Page::Preview;
+            return;
+        }
+        if self.panes.len() == 1 {
+            self.run(ctx, Cmd::ToggleDual);
+        }
+        self.view = View::Files;
+        self.compared = None;
+        self.verdicts.clear();
+        self.inspector.page = Page::Changes;
+        self.say("Comparing. Either pane can show another folder, commit or branch", false, None);
+    }
+
+    fn copy_to_other(&mut self) {
+        if self.panes.len() != 2 {
+            return self.say("Open a second pane first, with Ctrl+D", false, None);
+        }
+        let (tab, other) = (self.tab(), self.panes[1 - self.active].tab());
+        if other.past.is_some() {
+            return self.say("The other pane shows the past, which is read-only", false, None);
+        }
+        let past = tab.past.as_ref().zip(tab.repo.clone()).map(|(c, root)| (root, c.id.clone()));
+        let (paths, dest) = (tab.paths(), other.dir.clone());
+        if paths.is_empty() {
+            return self.say("Select something to copy", false, None);
+        }
+        self.transfer(paths, dest, false, past, Clash::Refuse);
     }
 
     fn restore(&mut self) {
@@ -984,6 +1206,9 @@ impl App {
         }
         let shortcuts = [
             (CMD | SHIFT, Key::P, Cmd::Palette(Mode::Commands)),
+            (CMD | SHIFT, Key::D, Cmd::Compare),
+            (CMD, Key::G, Cmd::ToggleGrid),
+            (Modifiers::NONE, Key::F6, Cmd::ToOther),
             (CMD | SHIFT, Key::F, Cmd::Palette(Mode::Text)),
             (CMD | SHIFT, Key::Z, Cmd::View(View::History)),
             (CMD | SHIFT, Key::N, Cmd::NewItem(true)),
@@ -1015,18 +1240,28 @@ impl App {
         if typing {
             return;
         }
+        // A step up or down is a whole line in the grid.
+        let line = self.tab().columns as isize;
         let page = ((ctx.content_rect().height() - 220.0) / theme::ROW).max(1.0) as isize;
         let (active, enter_name) = (self.active, self.tab().cursor.clone());
+        if ctx.input(|i| i.modifiers.ctrl) {
+            self.ctrl.0 = Some(Instant::now());
+        }
         let mut letters = String::new();
         ctx.input_mut(|i| {
             for (k, by) in [
-                (Key::ArrowDown, 1),
-                (Key::ArrowUp, -1),
+                (Key::ArrowDown, line),
+                (Key::ArrowUp, -line),
+                (Key::ArrowRight, isize::from(line > 1)),
+                (Key::ArrowLeft, -isize::from(line > 1)),
                 (Key::PageDown, page),
                 (Key::PageUp, -page),
                 (Key::Home, isize::MIN / 2),
                 (Key::End, isize::MAX / 2),
             ] {
+                if by == 0 {
+                    continue;
+                }
                 let tab = self.panes[active].tab_mut();
                 for _ in 0..i.count_and_consume_key(SHIFT, k) {
                     tab.step(by, true);
@@ -1072,7 +1307,17 @@ impl App {
                 match e {
                     Event::Copy => out.push(Cmd::Copy),
                     Event::Cut => out.push(Cmd::Cut),
-                    Event::Paste(t) => out.push(Cmd::Paste(t.clone())),
+                    Event::Paste(t) => {
+                        self.ctrl.1 = true;
+                        out.push(Cmd::Paste(t.clone()));
+                    }
+                    // Files copied in Explorer have no text, so egui says nothing about that Ctrl+V.
+                    Event::Key { key: Key::V, pressed: false, .. } if cfg!(windows) => {
+                        let held = self.ctrl.0.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                        if !std::mem::take(&mut self.ctrl.1) && held {
+                            out.push(Cmd::Paste(String::new()));
+                        }
+                    }
                     Event::Text(t) if !i.modifiers.command && !i.modifiers.alt && t != " " => letters.push_str(t),
                     _ => {}
                 }
@@ -1154,6 +1399,10 @@ impl App {
         }
         if glyph(ui, &t, bar.translate(vec2(68.0, 0.0)), icon::SIDEBAR_SIMPLE, true, "Inspector  Space") {
             out.push(Cmd::ToggleInspector);
+        }
+        let g = if self.cfg.grid { icon::LIST } else { icon::SQUARES_FOUR };
+        if glyph(ui, &t, bar.translate(vec2(136.0, 0.0)), g, true, "Grid or list  Ctrl+G") {
+            out.push(Cmd::ToggleGrid);
         }
         if glyph(ui, &t, bar.translate(vec2(102.0, 0.0)), icon::COMMAND, true, "All commands  Ctrl+Shift+P") {
             out.push(Cmd::Palette(Mode::Commands));
@@ -1269,6 +1518,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let t = self.t;
         self.receive(&ctx);
+        self.check_compare();
         if self.cfg.look == Look::System
             && ctx.input(|i| i.raw.system_theme).is_some_and(|s| (s == egui::Theme::Dark) != t.dark)
         {
@@ -1301,7 +1551,8 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     let tab = self.panes[self.active].tab();
-                    self.inspector.show(ui, tab, self.active, t, &self.w, &mut out);
+                    let sides = self.compared.clone().filter(|_| self.comparing);
+                    self.inspector.show(ui, tab, self.active, sides, t, &self.w, &mut out);
                 });
         }
         egui::CentralPanel::default().frame(flat(t.bg)).show(ui, |ui| match self.view {
@@ -1322,6 +1573,10 @@ impl eframe::App for App {
                         snap: tab.repo.as_ref().and_then(|r| self.snaps.get(r).cloned()),
                         sort: self.cfg.sort,
                         descending: self.cfg.descending,
+                        verdicts: self.comparing.then_some(&self.verdicts),
+                        grid: self.cfg.grid,
+                        thumbs: &self.thumbs,
+                        worker: &self.w,
                         cut: self.clipboard.as_ref().filter(|c| c.1).map_or(&[], |c| &c.0),
                     };
                     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", i)));

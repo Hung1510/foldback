@@ -3,12 +3,14 @@
 use crate::code::Code;
 use eframe::egui;
 use foldback_core::{
+    compare::Verdict,
     git::{Commit, DiffLine, Ref, RepoSummary, Since, Snapshot},
     listing::Entry,
     reclaim::Junk,
     search::Hit,
 };
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -42,6 +44,9 @@ pub enum Msg {
     Repos { ticket: u64, rows: Vec<RepoSummary> },
     Junk { ticket: u64, found: Vec<Junk> },
     OpDone { id: u64, result: Result<Done, Failure> },
+    Thumb { key: crate::thumbs::Key, image: Option<egui::ColorImage> },
+    Size { path: PathBuf, bytes: u64 },
+    Compared { ticket: u64, verdicts: BTreeMap<String, Verdict> },
     DiskChanged(Vec<PathBuf>),
 }
 

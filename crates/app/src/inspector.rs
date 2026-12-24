@@ -10,6 +10,7 @@ use crate::{
 use eframe::egui::{self, Align2, Id, ScrollArea, Sense, Ui, Vec2, vec2};
 use egui_phosphor::regular as icon;
 use foldback_core::{
+    compare::Side,
     git::{self, Commit, DiffLine, system_time},
     listing::{Kind, extension},
     paths::human_size,
@@ -31,11 +32,19 @@ struct Key {
     page: Page,
     stamp: Option<std::time::SystemTime>,
     dark: bool,
+    versus: Option<Versus>,
+    round: u64,
 }
+
+/// The same name in the left and right pane, while comparing.
+#[derive(Clone, PartialEq)]
+pub struct Versus(pub Side, pub Side);
 
 pub struct Inspector {
     pub page: Page,
     key: Option<Key>,
+    /// Goes up when either side of a comparison may have changed on disk.
+    pub round: u64,
     pub latest: Latest,
     ticket: u64,
     preview: Option<Preview>,
@@ -51,6 +60,7 @@ impl Inspector {
         Self {
             page: Page::Preview,
             key: None,
+            round: 0,
             latest: Latest::default(),
             ticket: 0,
             preview: None,
@@ -75,13 +85,15 @@ impl Inspector {
         }
     }
 
-    fn request(&mut self, tab: &Tab, row: &Row, t: Theme, w: &Worker) {
+    fn request(&mut self, tab: &Tab, row: &Row, versus: Option<Versus>, t: Theme, w: &Worker) {
         let key = Key {
             path: row.entry.path.clone(),
             past: tab.past.as_ref().map(|c| c.id.clone()),
             page: self.page,
             stamp: if tab.past.is_none() { row.entry.modified } else { None },
             dark: t.dark,
+            versus: versus.filter(|_| self.page == Page::Changes),
+            round: self.round,
         };
         if self.key.as_ref() == Some(&key) {
             return;
@@ -106,6 +118,12 @@ impl Inspector {
                 };
                 Msg::Preview { ticket, preview: preview.map_or_else(Preview::Note, |b| render(&entry.name, &b, &t)) }
             }),
+            (Page::Changes, ..) if key.versus.is_some() => w.spawn(move || {
+                let Some(Versus(a, b)) = key.versus else { unreachable!() };
+                // Missing on one side reads as empty, so the diff shows the whole file.
+                let (old, new) = (a.read().unwrap_or_default(), b.read().unwrap_or_default());
+                Msg::Changes { ticket, lines: git::diff(&old, &new).map_err(|e| e.to_string()) }
+            }),
             (Page::Changes, Some(root), Some(rel)) => w.spawn(move || {
                 let lines = git::diff_with_disk(&root, key.past.as_deref(), &rel).map_err(|e| e.to_string());
                 Msg::Changes { ticket, lines }
@@ -118,24 +136,60 @@ impl Inspector {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, tab: &Tab, pane: usize, t: Theme, w: &Worker, out: &mut Vec<Cmd>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        tab: &Tab,
+        pane: usize,
+        other: Option<(Side, Side)>,
+        t: Theme,
+        w: &Worker,
+        out: &mut Vec<Cmd>,
+    ) {
+        // A folder has fewer pages. Remember the one that was open for the next file.
+        let wanted = self.page;
+        let shown = self.pages(ui, tab, pane, other, t, w, out);
+        if self.page == shown {
+            self.page = wanted;
+        }
+    }
+
+    /// Returns the page it settled on before any click.
+    #[allow(clippy::too_many_arguments)]
+    fn pages(
+        &mut self,
+        ui: &mut Ui,
+        tab: &Tab,
+        pane: usize,
+        other: Option<(Side, Side)>,
+        t: Theme,
+        w: &Worker,
+        out: &mut Vec<Cmd>,
+    ) -> Page {
         let picked = tab.picked();
         let row = match picked[..] {
             [one] => one.clone(),
             _ => {
                 empty(ui, t, tab, &picked);
-                return;
+                return self.page;
             }
         };
         let e = &row.entry;
-        if e.kind == Kind::Dir && self.page == Page::Changes || tab.repo.is_none() {
+        let versus = other.map(|(a, b)| Versus(a.join(&e.name), b.join(&e.name)));
+        let has_pages = tab.repo.is_some() || versus.is_some();
+        if e.kind == Kind::Dir && self.page == Page::Changes
+            || !has_pages
+            || self.page == Page::History && tab.repo.is_none()
+        {
             self.page = Page::Preview;
         }
+        let settled = self.page;
         ui.add_space(12.0);
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         clipped(ui, head.left_center() + vec2(14.0, 0.0), head.width() - 28.0, &e.name, bold(14.0), t.text);
         let mut facts = vec![];
-        if e.kind == Kind::File {
+        if e.kind == Kind::File || e.size > 0 {
             facts.push(human_size(e.size));
         }
         facts.push(match &tab.past {
@@ -153,16 +207,23 @@ impl Inspector {
             ink,
         );
 
-        if tab.repo.is_some() {
+        if has_pages {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (page, label) in [
                     (Page::Preview, "Preview"),
-                    (Page::Changes, if tab.past.is_some() { "Since then" } else { "Changes" }),
+                    (
+                        Page::Changes,
+                        match (&versus, &tab.past) {
+                            (Some(_), _) => "Left to right",
+                            (None, Some(_)) => "Since then",
+                            (None, None) => "Changes",
+                        },
+                    ),
                     (Page::History, "History"),
                 ] {
-                    if page == Page::Changes && e.kind == Kind::Dir {
+                    if page == Page::Changes && e.kind == Kind::Dir || page == Page::History && tab.repo.is_none() {
                         continue;
                     }
                     let on = self.page == page;
@@ -194,9 +255,10 @@ impl Inspector {
                     },
                 );
             });
-            return;
+            return settled;
         }
-        self.request(tab, &row, t, w);
+        let comparing = versus.is_some();
+        self.request(tab, &row, versus, t, w);
         let id = Id::unique(&e.path).value();
         match self.page {
             Page::Preview => match &self.preview {
@@ -222,7 +284,9 @@ impl Inspector {
                 Some(Ok(lines)) if lines.is_empty() => pad(ui, |ui| {
                     ui.colored_label(
                         t.dim,
-                        if tab.past.is_some() {
+                        if comparing {
+                            "The same on both sides."
+                        } else if tab.past.is_some() {
                             "The file is the same today."
                         } else {
                             "No changes since the last commit."
@@ -237,6 +301,7 @@ impl Inspector {
             },
             Page::History => self.history(ui, tab, pane, t, out),
         }
+        settled
     }
 
     fn history(&self, ui: &mut Ui, tab: &Tab, pane: usize, t: Theme, out: &mut Vec<Cmd>) {
@@ -293,7 +358,7 @@ fn empty(ui: &mut Ui, t: Theme, tab: &Tab, picked: &[&Row]) {
         for (g, k, v) in [
             (icon::FOLDER, "Folders", dirs.to_string()),
             (icon::FILE, "Files", (rows.len() - dirs).to_string()),
-            (icon::HARD_DRIVE, "Size of files", human_size(bytes)),
+            (icon::HARD_DRIVE, "Total size", human_size(bytes)),
         ] {
             ui.horizontal(|ui| {
                 ui.colored_label(t.dim, format!("{g}  {k}"));
@@ -305,8 +370,10 @@ fn empty(ui: &mut Ui, t: Theme, tab: &Tab, picked: &[&Row]) {
 
 fn render(name: &str, bytes: &[u8], t: &Theme) -> Preview {
     let ext = extension(name);
-    if ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"].contains(&ext.as_str()) {
-        return picture(bytes).unwrap_or_else(|e| Preview::Note(format!("This image could not be read: {e}")));
+    if crate::thumbs::is_picture(&ext) {
+        return picture(bytes, 1600)
+            .map(|(image, full)| Preview::Image { image, full })
+            .unwrap_or_else(|e| Preview::Note(format!("This image could not be read: {e}")));
     }
     if ext == "svg"
         && let Ok(image) = egui_extras::image::load_svg_bytes(bytes, &Default::default())
@@ -321,7 +388,8 @@ fn render(name: &str, bytes: &[u8], t: &Theme) -> Preview {
     }
 }
 
-fn picture(bytes: &[u8]) -> Result<Preview, image::ImageError> {
+/// Decodes an image, shrunk to fit `max`, with its original size.
+pub fn picture(bytes: &[u8], max: u32) -> Result<(egui::ColorImage, [usize; 2]), image::ImageError> {
     use image::{ImageDecoder, ImageReader, Limits};
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
@@ -332,8 +400,8 @@ fn picture(bytes: &[u8]) -> Result<Preview, image::ImageError> {
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(turn);
     let full = [img.width() as usize, img.height() as usize];
-    let small = if full[0].max(full[1]) > 1600 { img.thumbnail(1600, 1600) } else { img };
+    let small = if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img };
     let rgba = small.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(Preview::Image { image: egui::ColorImage::from_rgba_unmultiplied(size, &rgba), full })
+    Ok((egui::ColorImage::from_rgba_unmultiplied(size, &rgba), full))
 }

@@ -13,11 +13,14 @@ use foldback_core::{
 };
 use std::path::{Path, PathBuf};
 
+/// Repository and commit to copy from, or None for the disk.
+pub type Past = Option<(PathBuf, String)>;
+
 pub enum Overlay {
     Palette(Palette),
     Name(NameBox),
     Bulk(Bulk),
-    Clash { paths: Vec<PathBuf>, dest: PathBuf, moving: bool, taken: Vec<String> },
+    Clash { paths: Vec<PathBuf>, dest: PathBuf, moving: bool, past: Past, taken: Vec<String> },
     Edited { id: u64, text: String },
     Reclaim { bytes: u64, count: usize },
 }
@@ -268,7 +271,7 @@ pub fn show(o: &mut Overlay, ctx: &egui::Context, t: Theme, out: &mut Vec<Cmd>) 
         Overlay::Palette(p) => p.show(ui, t, out),
         Overlay::Name(n) => name_box(ui, t, n, out),
         Overlay::Bulk(b) => bulk(ui, t, b, out),
-        Overlay::Clash { paths, dest, moving, taken } => {
+        Overlay::Clash { paths, dest, moving, past, taken } => {
             ui.set_width(420.0);
             let what = match &taken[..] {
                 [one] => format!("\u{201c}{one}\u{201d} is already in {}", name_of(dest)),
@@ -284,7 +287,13 @@ pub fn show(o: &mut Overlay, ctx: &egui::Context, t: Theme, out: &mut Vec<Cmd>) 
                     [("Keep both", KeepBoth, true), ("Replace", Replace, false), ("Skip", Skip, false)]
                 {
                     if button(ui, t, label, main) {
-                        out.push(Cmd::Transfer { paths: paths.clone(), dest: dest.clone(), moving: *moving, clash });
+                        out.push(Cmd::Transfer {
+                            paths: paths.clone(),
+                            dest: dest.clone(),
+                            moving: *moving,
+                            past: past.clone(),
+                            clash,
+                        });
                         done = true;
                     }
                 }

@@ -261,6 +261,8 @@ pub fn history(ui: &mut Ui, t: Theme, ops: &[Op], tools: &Tools, out: &mut Vec<C
                 Kind::Trash => icon::TRASH,
                 Kind::NewFolder => icon::FOLDER_PLUS,
                 Kind::NewFile => icon::FILE_PLUS,
+                Kind::Discard => icon::ERASER,
+                Kind::Extract | Kind::Compress => icon::FILE_ZIP,
                 Kind::Restore => icon::CLOCK_COUNTER_CLOCKWISE,
                 Kind::Reclaim => icon::BROOM,
             };

@@ -17,6 +17,8 @@ pub struct Config {
     pub look: Look,
     pub hidden: bool,
     pub inspector: bool,
+    pub grid: bool,
+    pub folder_sizes: bool,
     pub pins: Vec<PathBuf>,
     /// Program that opens files and folders for editing.
     pub editor: String,
@@ -31,6 +33,8 @@ impl Default for Config {
             look: Look::System,
             hidden: false,
             inspector: true,
+            grid: false,
+            folder_sizes: false,
             pins: vec![],
             editor: if cfg!(windows) { "code.cmd" } else { "code" }.into(),
             sort: SortKey::Name,
