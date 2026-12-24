@@ -95,7 +95,7 @@ Deleted and replaced files are *renamed* into a vault on the same disk, so delet
 
 ## Good to know
 
-- **It's early.** Version 0.1, tested by an automated suite on Windows, macOS and Linux. Try it on something you can afford to lose first.
+- **It's early.** This is version 0.1. The file operations have automated tests on every push, but the app itself has mostly been used on Linux so far. Try it on something you can afford to lose first, and please report what breaks on Windows and macOS.
 - **The vault takes space** until you empty it: *Undo history*, or `fb purge --older-than 30`. Deleted files are not in the system recycle bin.
 - **Reclaim is permanent.** It's the one thing undo can't take back, which is why it's so strict.
 - **Not there yet:** archives as folders, network protocols, thumbnails, copying files to and from Explorer or Finder with the clipboard (drag *into* Foldback works).
