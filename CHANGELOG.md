@@ -8,6 +8,6 @@ The first release.
 - **Only on this machine** lists repositories with uncommitted, unpushed or stashed work.
 - Tabs, two panes, drag and drop, fuzzy find, search in files, bulk rename, previews, dark and light themes.
 
-This is an early version. Try it on files you can afford to lose first. The macOS build has not been tried by hand yet.
+This is an early version. Try it on files you can afford to lose first. macOS is untested.
 
 Builds are not signed, so Windows SmartScreen will warn you. Choose *More info*, then *Run anyway*. Each archive comes with a SHA-256 checksum.

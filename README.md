@@ -38,11 +38,11 @@ And the things you'd expect: tabs, two panes, drag and drop, Git status, fuzzy f
 
 ## Install
 
-Download the latest version for Windows, macOS or Linux from [Releases](https://github.com/Hung1510/foldback/releases), unpack it, and run `foldback`. The `fb` command line is in the same archive.
+Download the latest version for Windows or Linux from [Releases](https://github.com/Hung1510/foldback/releases), unpack it, and run `foldback`. The `fb` command line is in the same archive.
 
 Builds are not signed yet. Windows SmartScreen will warn you: choose *More info*, then *Run anyway*. The Linux build needs Ubuntu 24.04 or something as recent.
 
-Or build it with [Rust](https://rustup.rs):
+Or build it with [Rust](https://rustup.rs). This is the way to try it on macOS, which is untested so far:
 
 ```sh
 cargo install --git https://github.com/Hung1510/foldback foldback foldback-cli
@@ -97,7 +97,7 @@ Deleted and replaced files are *renamed* into a vault on the same disk, so delet
 
 ## Good to know
 
-- **It's early.** This is version 0.1. The file operations have automated tests on every push, but the app itself has mostly been used on Linux so far. Try it on something you can afford to lose first, and please report what breaks on Windows and macOS.
+- **It's early.** This is version 0.1. The file operations have automated tests on Windows and Linux on every push. macOS is untested, and reports from there are very welcome. Try it on something you can afford to lose first.
 - **The vault takes space** until you empty it: *Undo history*, or `fb purge --older-than 30`. Deleted files are not in the system recycle bin.
 - **Reclaim is permanent.** It's the one thing undo can't take back, which is why it's so strict.
 - **Not there yet:** archives as folders, network protocols, thumbnails, copying files to and from Explorer or Finder with the clipboard (drag *into* Foldback works).
