@@ -1,0 +1,20 @@
+name: Bug
+description: Something did the wrong thing
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: System and version
+      placeholder: Windows 11, Foldback 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: If files were involved, the last lines of `fb log --json -n 3`
+      description: This contains your file paths. Remove anything private.
+      render: json

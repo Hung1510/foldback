@@ -1,0 +1,112 @@
+<h1 align="center">
+  <img src="crates/app/assets/icon.svg" width="72" alt=""><br>
+  Foldback
+</h1>
+
+<p align="center">
+  <b>The file manager that remembers.</b><br>
+  Drag any folder back through its Git history. Undo any file operation, even after a restart.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Hung1510/foldback/actions/workflows/ci.yml"><img src="https://github.com/Hung1510/foldback/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-45c4b0" alt="MIT license"></a>
+</p>
+
+![Dragging a folder's timeline back to 2023, finding a deleted file, restoring it, then undoing that](docs/demo.gif)
+
+<p align="center"><sub>Browsing ripgrep's history: a file deleted years ago comes back with Ctrl+R, and Ctrl+Z takes it away again. Nothing was checked out.</sub></p>
+
+## What it does
+
+**Every folder in a repository has a timeline.** Drag it and the list, the preview and the diff all follow. Files that are gone today are red, files that differ are amber. No checkout, no stash, no touching your working tree. Branches, tags and things like `HEAD~3` open the same way.
+
+**Undo that you can rely on.** Copy, move, rename, delete, replace and restore are written to a journal *before* the disk is touched. So undo works after a restart, after a crash half-way through, and for things done from the command line. It never overwrites a newer file, and it stops if a copy was edited since.
+
+**Clear build junk without the fear.** Finds `node_modules`, `target`, `.venv`, `bin`/`obj`, Gradle, Unreal and 20 or so others, and shows how long each project has been idle. It refuses any folder that has files tracked by Git or a repository inside.
+
+**See work that exists only on this machine.** One screen lists every repository with uncommitted edits, unpushed commits on *any* branch, or forgotten stashes.
+
+And the things you'd expect: tabs, two panes, drag and drop, Git status, fuzzy find, search in files, bulk rename with live preview, syntax highlighting, image previews, light and dark themes, and *Copy path as* for WSL, Windows, repository-relative and GitHub links.
+
+<table>
+  <tr>
+    <td><img src="docs/reclaim.png" alt="Build folders sorted by size, with one kept because Git tracks files in it"></td>
+    <td><img src="docs/rename.png" alt="Bulk rename with a live preview of every new name"></td>
+  </tr>
+</table>
+
+## Install
+
+With [Rust](https://rustup.rs) installed:
+
+```sh
+cargo install --git https://github.com/Hung1510/foldback foldback foldback-cli
+```
+
+That gives you `foldback`, the app, and `fb`, the command line. To try it without Rust, open the latest green run under [Actions](https://github.com/Hung1510/foldback/actions/workflows/ci.yml) and download the artifact for your system (needs a GitHub login). Builds are not signed yet, so Windows SmartScreen will ask.
+
+## `fb`, the same thing in a terminal
+
+```console
+$ fb rm src/parser old-notes.md
+Deleted 2 items  (fb undo 41)
+
+$ fb undo
+Undid #41: Deleted 2 items
+
+$ fb at v1.2 src            # list a folder as it was at a tag
+$ fb at HEAD~20 src/lib.rs  # print a file from 20 commits ago
+$ fb restore v1.2 src/old   # bring something back, undoable
+$ fb repos ~/code           # what would I lose if this disk died?
+$ fb reclaim ~/code --idle 30 --yes
+```
+
+The app and `fb` share one journal, so either can undo the other. Every command takes `--json`.
+
+### Letting an AI agent touch your files
+
+Tell it to use `fb rm`, `fb mv` and `fb cp`, and give it a name:
+
+```sh
+export FOLDBACK_BY=agent
+```
+
+Its operations then show up in *Undo history* under that name, and you can take back any one of them. This covers what goes through `fb`. It does not see edits made directly to files, so keep committing.
+
+## Keys
+
+| | | | |
+|---|---|---|---|
+| `Ctrl+P` | Find a file | `Alt+,` `Alt+.` | Older, newer commit |
+| `Ctrl+Shift+F` | Search in files | `Esc` | Back to now |
+| `Ctrl+Shift+P` | All commands | `Ctrl+R` | Restore from the past |
+| `Ctrl+Z` `Ctrl+Y` | Undo, redo | `Ctrl+D` | Two panes |
+| `Ctrl+Shift+Z` | Undo history | `Space` | Inspector |
+| `F2` | Rename, or bulk rename | `Ctrl+E` | Open in editor |
+
+Type to jump to a file. `/` filters. On macOS, Ctrl is Cmd.
+
+## How undo works
+
+An operation is a list of small steps, each with an exact reverse. Foldback plans them, checks that all of them can work, writes the plan to an append-only log, then runs them and logs each one. If a step fails, the finished ones are taken back.
+
+Deleted and replaced files are *renamed* into a vault on the same disk, so deleting 40 GB is instant. Copies are written under a temporary name first, so a half-written file never looks finished. More in [docs/design.md](docs/design.md).
+
+## Good to know
+
+- **It's early.** Version 0.1, tested by an automated suite on Windows, macOS and Linux. Try it on something you can afford to lose first.
+- **The vault takes space** until you empty it: *Undo history*, or `fb purge --older-than 30`. Deleted files are not in the system recycle bin.
+- **Reclaim is permanent.** It's the one thing undo can't take back, which is why it's so strict.
+- **Not there yet:** archives as folders, network protocols, thumbnails, copying files to and from Explorer or Finder with the clipboard (drag *into* Foldback works).
+- **No network access, no telemetry.**
+
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) shows how the code is laid out, and adding a kind of build folder is a one-line change.
+
+## Thanks
+
+The idea of a serious file manager in Rust came from [rustyfiles](https://github.com/gelenmedya/rustyfiles), which does far more as a general Explorer replacement. Foldback is written from scratch with a narrower aim. It stands on [egui](https://github.com/emilk/egui), [libgit2](https://libgit2.org), and the search libraries from [ripgrep](https://github.com/BurntSushi/ripgrep) and [Helix](https://github.com/helix-editor/nucleo).
+
+MIT licensed. The bundled Inter and JetBrains Mono fonts are under the SIL Open Font License.

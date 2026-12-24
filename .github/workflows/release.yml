@@ -1,0 +1,52 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          dir="foldback-$TAG-$TARGET"
+          mkdir "$dir"
+          cp README.md LICENSE "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/"{foldback,fb}.exe "$dir/"
+            7z a "$dir.zip" "$dir"
+            sha256sum "$dir.zip" > "$dir.zip.sha256"
+          else
+            cp "target/$TARGET/release/"{foldback,fb} "$dir/"
+            tar czf "$dir.tar.gz" "$dir"
+            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes || true
+          shopt -s nullglob
+          gh release upload "$TAG" foldback-"$TAG"-*.zip* foldback-"$TAG"-*.tar.gz* --clobber
