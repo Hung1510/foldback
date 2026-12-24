@@ -3,7 +3,9 @@ use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use foldback_core::{
-    actions, git,
+    actions,
+    compare::{Side, Verdict, compare},
+    git,
     git::Since,
     journal::{Journal, State},
     listing::{Kind, natural_cmp},
@@ -72,6 +74,20 @@ enum Cmd {
     At { rev: String, path: Option<PathBuf> },
     /// Bring a file or folder back from a commit. Uncommitted changes go to the vault
     Restore { rev: String, path: PathBuf },
+    /// Take tracked files back to what Git has staged. Unlike git restore, undo works
+    Discard {
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+    },
+    /// Compare two folders. Either can be REV:PATH, such as main:src
+    Compare { left: String, right: String },
+    /// Unpack a zip or tar archive into one new folder
+    Extract { archive: PathBuf },
+    /// Pack files that share a folder into a new zip beside them
+    Zip {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Find repositories with work that exists only on this machine
     Repos {
         #[arg(default_value = ".")]
@@ -176,6 +192,15 @@ fn run(cli: &Cli) -> Result<()> {
             let commit = git::resolve(&root, rev)?;
             done(cli, &journal, actions::restore(&journal, &root, &commit.id, &rel, &quiet)?)
         }
+        Cmd::Discard { paths } => {
+            let (root, _) = in_repo(&paths[0])?;
+            let inside = |p: &PathBuf| in_repo(p).map(|(_, rel)| root.join(rel));
+            let paths = paths.iter().map(inside).collect::<Result<Vec<_>>>()?;
+            done(cli, &journal, actions::discard(&journal, &root, &paths, &quiet)?)
+        }
+        Cmd::Compare { left, right } => compare_sides(cli, left, right),
+        Cmd::Extract { archive } => done(cli, &journal, actions::extract(&journal, archive, &quiet)?),
+        Cmd::Zip { paths } => done(cli, &journal, actions::compress(&journal, paths, &quiet)?),
         Cmd::Repos { root, all, depth } => repos(cli, root, *all, *depth),
         Cmd::Reclaim { root, idle, yes } => reclaim(cli, &journal, root, *idle, *yes),
         Cmd::Purge { older_than } => {
@@ -302,6 +327,35 @@ fn at(cli: &Cli, rev: &str, path: Option<&Path>) -> Result<()> {
         };
         println!("{style}{}{slash}{style:#}{DIM}{note}{DIM:#}", e.entry.name);
     }
+    Ok(())
+}
+
+/// A folder on disk, or `REV:PATH` with the path counted from the repository root, as in Git.
+fn side(text: &str) -> Result<Side> {
+    if Path::new(text).is_dir() {
+        return Ok(Side::Disk(text.into()));
+    }
+    let (rev, rel) = text.split_once(':').with_context(|| format!("there is no folder {text}"))?;
+    let (root, _) = in_repo(Path::new("."))?;
+    Ok(Side::Past { id: git::resolve(&root, rev)?.id, root, rel: rel.trim_matches('/').into() })
+}
+
+fn compare_sides(cli: &Cli, left: &str, right: &str) -> Result<()> {
+    let verdicts = compare(&side(left)?, &side(right)?, &|| true)?;
+    if cli.json {
+        println!("{}", serde_json::to_string(&verdicts)?);
+        return Ok(());
+    }
+    let mut same = 0;
+    for (name, v) in &verdicts {
+        match v {
+            Verdict::Same => same += 1,
+            Verdict::Differs => println!("{YELLOW}differs{YELLOW:#}     {name}"),
+            Verdict::Left => println!("{RED}only left{RED:#}   {name}"),
+            Verdict::Right => println!("{GREEN}only right{GREEN:#}  {name}"),
+        }
+    }
+    println!("{DIM}{same} the same{DIM:#}");
     Ok(())
 }
 
