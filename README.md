@@ -23,11 +23,17 @@
 
 **Undo that you can rely on.** Copy, move, rename, delete, replace and restore are written to a journal *before* the disk is touched. So undo works after a restart, after a crash half-way through, and for things done from the command line. It never overwrites a newer file, and it stops if a copy was edited since.
 
+**Compare anything with anything.** Put two panes side by side and press Ctrl+Shift+D. Each side can be a folder, a commit or a branch, so you can read `main` against your feature branch, or last month against today, with nothing checked out. F6 copies a file across.
+
+**Discard changes, then change your mind.** `git restore` throws edits away for good. Here they go to the vault first, and Ctrl+Z brings them back.
+
 **Clear build junk without the fear.** Finds `node_modules`, `target`, `.venv`, `bin`/`obj`, Gradle, Unreal and 20 or so others, and shows how long each project has been idle. It refuses any folder that has files tracked by Git or a repository inside.
 
 **See work that exists only on this machine.** One screen lists every repository with uncommitted edits, unpushed commits on *any* branch, or forgotten stashes.
 
-And the things you'd expect: tabs, two panes, drag and drop, Git status, fuzzy find, search in files, bulk rename with live preview, syntax highlighting, image previews, light and dark themes, and *Copy path as* for WSL, Windows, repository-relative and GitHub links.
+And the things you'd expect: tabs, a thumbnail grid, folder sizes, zip and tar, drag and drop, Git status, copy and paste with Windows Explorer, fuzzy find, search in files, bulk rename with live preview, syntax highlighting, light and dark themes, and *Copy path as* for WSL, Windows, repository-relative and GitHub links.
+
+![Two panes comparing a folder in 2023 with today, with the diff of one file](docs/compare.png)
 
 <table>
   <tr>
@@ -60,6 +66,8 @@ Undid #41: Deleted 2 items
 $ fb at v1.2 src            # list a folder as it was at a tag
 $ fb at HEAD~20 src/lib.rs  # print a file from 20 commits ago
 $ fb restore v1.2 src/old   # bring something back, undoable
+$ fb compare main:src dev:src   # how do two branches differ?
+$ fb discard src            # git restore, but undoable
 $ fb repos ~/code           # what would I lose if this disk died?
 $ fb reclaim ~/code --idle 30 --yes
 ```
@@ -85,7 +93,9 @@ Its operations then show up in *Undo history* under that name, and you can take 
 | `Ctrl+Shift+P` | All commands | `Ctrl+R` | Restore from the past |
 | `Ctrl+Z` `Ctrl+Y` | Undo, redo | `Ctrl+D` | Two panes |
 | `Ctrl+Shift+Z` | Undo history | `Space` | Inspector |
-| `F2` | Rename, or bulk rename | `Ctrl+E` | Open in editor |
+| `F2` | Rename, or bulk rename | `Ctrl+Shift+D` | Compare the panes |
+| `Ctrl+E` | Open in editor | `F6` | Copy to the other pane |
+| `Ctrl+G` | Grid or list | `` Ctrl+` `` | Terminal here |
 
 Type to jump to a file. `/` filters. On macOS, Ctrl is Cmd.
 
@@ -97,10 +107,10 @@ Deleted and replaced files are *renamed* into a vault on the same disk, so delet
 
 ## Good to know
 
-- **It's early.** This is version 0.1. The file operations have automated tests on Windows and Linux on every push. macOS is untested, and reports from there are very welcome. Try it on something you can afford to lose first.
+- **It's early.** This is version 0.2. The file operations have automated tests on Windows and Linux on every push. macOS is untested, and reports from there are very welcome. Try it on something you can afford to lose first.
 - **The vault takes space** until you empty it: *Undo history*, or `fb purge --older-than 30`. Deleted files are not in the system recycle bin.
 - **Reclaim is permanent.** It's the one thing undo can't take back, which is why it's so strict.
-- **Not there yet:** archives as folders, network protocols, thumbnails, copying files to and from Explorer or Finder with the clipboard (drag *into* Foldback works).
+- **Not there yet:** browsing inside archives, network protocols, Git LFS, dragging files *out* to other programs, and sharing copied files with file managers on macOS and Linux (dragging *into* Foldback works everywhere).
 - **No network access, no telemetry.**
 
 ## Contributing

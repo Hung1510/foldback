@@ -27,6 +27,16 @@ On the same volume as the file when possible, so deleting is a rename: `<data>/v
 
 The data folder is `%LOCALAPPDATA%\foldback`, `~/Library/Application Support/foldback` or `~/.local/share/foldback`.
 
+Operations that create content (restoring from history, discarding, extracting, compressing) build it in the vault first and then rename it into place. If building fails, nothing in your folder has changed.
+
+## Archives
+
+Entries that would land outside the target folder make the whole extraction fail. Links inside archives are skipped, never created, so a later entry cannot be written through one. Everything lands in one new folder, never loose among your files.
+
+## Comparing
+
+Two commits are compared by object id, without reading content. With a disk on either side, sizes are checked first and then bytes, ignoring CRLF against LF. Below the top level, files that Git ignores do not count, or every folder holding build output would differ.
+
 ## Git without `git`
 
 Repositories are read with libgit2 inside the process. Running `git status` in a folder executes whatever its `.git/config` names as `core.fsmonitor` or as a filter. That is fine for your own repositories and not for a zip you just unpacked, and a file manager visits both.
