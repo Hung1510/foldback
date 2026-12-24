@@ -10,6 +10,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,9 +74,8 @@ pub fn fingerprint(path: &Path) -> Result<Print> {
     let mut stack = vec![path.to_path_buf()];
     while let Some(path) = stack.pop() {
         let meta = std::fs::symlink_metadata(&path).at(&path)?;
-        let t = filetime::FileTime::from_last_modification_time(&meta);
         p.items += 1;
-        p.newest = p.newest.max(t.unix_seconds() * 1_000_000 + i64::from(t.nanoseconds() / 1000));
+        p.newest = p.newest.max(meta.modified().map_or(0, micros));
         if meta.is_dir() {
             for e in std::fs::read_dir(&path).at(&path)? {
                 stack.push(e.at(&path)?.path());
@@ -85,6 +85,10 @@ pub fn fingerprint(path: &Path) -> Result<Print> {
         }
     }
     Ok(p)
+}
+
+fn micros(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
 
 pub fn exists(path: &Path) -> bool {
@@ -309,7 +313,6 @@ fn copy_tree(from: &Path, to: &Path, progress: &Progress) -> Result<()> {
     if ft.is_symlink() {
         return copy_link(from, to).at(from);
     }
-    let mtime = filetime::FileTime::from_last_modification_time(&meta);
     if ft.is_dir() {
         std::fs::create_dir(to).at(to)?;
         for item in std::fs::read_dir(from).at(from)? {
@@ -325,8 +328,11 @@ fn copy_tree(from: &Path, to: &Path, progress: &Progress) -> Result<()> {
     } else {
         return Err(Error::Refused(format!("{} is a device or socket", from.display())));
     }
-    // Some file systems cannot store times; the data is still good.
-    let _ = filetime::set_file_mtime(to, mtime);
+    // Windows keeps file times by itself. Some disks cannot store them, and the data is still good.
+    #[cfg(unix)]
+    if let Ok(t) = meta.modified() {
+        let _ = std::fs::File::open(to).and_then(|f| f.set_modified(t));
+    }
     Ok(())
 }
 
@@ -349,7 +355,11 @@ fn copy_file(from: &Path, to: &Path, len: u64, progress: &Progress) -> Result<()
         dst.write_all(&buf[..n]).at(to)?;
         progress.done.fetch_add(n as u64, Relaxed);
     }
-    std::fs::set_permissions(to, std::fs::metadata(from).at(from)?.permissions()).at(to)
+    let meta = src.metadata().at(from)?;
+    if let Ok(t) = meta.modified() {
+        let _ = dst.set_modified(t);
+    }
+    std::fs::set_permissions(to, meta.permissions()).at(to)
 }
 
 #[cfg(unix)]

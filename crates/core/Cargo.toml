@@ -13,7 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror = "2"
 dirs = "6"
-filetime = "0.2"
 git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 ignore = "0.4"
 grep-regex = "0.1"
@@ -21,7 +20,6 @@ grep-searcher = "0.1"
 nucleo-matcher = "0.3"
 rayon = "1"
 regex = "1"
-time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 
 [dev-dependencies]
 tempfile = "3"

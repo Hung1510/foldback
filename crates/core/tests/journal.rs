@@ -288,10 +288,9 @@ fn purge_empties_the_vault_and_says_so() {
 fn copies_keep_their_times() {
     let b = Bench::new();
     let f = b.write("a", "a");
-    let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
-    filetime::set_file_mtime(&f, old).unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
     fs::create_dir(b.at("d")).unwrap();
     actions::copy(&b.j, &[f], &b.at("d"), Clash::Refuse, &quiet()).unwrap();
-    let meta = fs::metadata(b.at("d/a")).unwrap();
-    assert_eq!(filetime::FileTime::from_last_modification_time(&meta), old);
+    assert_eq!(fs::metadata(b.at("d/a")).unwrap().modified().unwrap(), old);
 }
