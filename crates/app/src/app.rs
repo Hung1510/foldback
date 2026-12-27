@@ -54,6 +54,9 @@ pub enum Cmd {
     Up,
     Seek(usize, Option<Commit>),
     SeekRev(usize, String),
+    /// Shows a deleted file in its folder, at the last commit that had it.
+    Unearth(PathBuf, Commit),
+    Hash,
     Older,
     Newer,
     NewTab,
@@ -117,6 +120,8 @@ pub fn commands() -> Vec<(&'static str, &'static str, Cmd)> {
     vec![
         ("Find a file by name", "Ctrl+P", Cmd::Palette(Mode::Files)),
         ("Search inside files", "Ctrl+Shift+F", Cmd::Palette(Mode::Text)),
+        ("Find a deleted file", "Ctrl+Shift+O", Cmd::Palette(Mode::Deleted)),
+        ("Copy SHA-256", "", Cmd::Hash),
         ("Undo last operation", "Ctrl+Z", Cmd::Undo),
         ("Redo", "Ctrl+Y", Cmd::Redo),
         ("Show undo history", "Ctrl+Shift+Z", Cmd::View(View::History)),
@@ -522,6 +527,15 @@ impl App {
                         p.files = Some(files);
                     }
                 }
+                Msg::Gone { root, items } => {
+                    if let Some(Overlay::Palette(p)) = &mut self.overlay
+                        && p.root == root
+                        && p.mode == Mode::Deleted
+                    {
+                        p.files = Some(items.iter().map(|d| d.path.display().to_string()).collect());
+                        p.gone = items;
+                    }
+                }
                 Msg::Hits { ticket, hits } => {
                     if let Some(Overlay::Palette(p)) = &mut self.overlay
                         && p.ticket == ticket
@@ -693,6 +707,10 @@ impl App {
             }
             Ok(Done::Undid(op)) => self.say(format!("Undid: {}", op.title), false, None),
             Ok(Done::Redid(t)) => self.say(format!("Redid: {t}"), false, None),
+            Ok(Done::Copied { text, note }) => {
+                self.w.sender().1.copy_text(text);
+                self.say(note, false, None);
+            }
             Ok(Done::Said(t)) => self.say(t, false, None),
             Err(Failure { text, edited: Some(id) }) => self.overlay = Some(Overlay::Edited { id, text }),
             Err(f) => self.say(f.text, true, None),
@@ -789,6 +807,7 @@ impl App {
                     | Cmd::Extract
                     | Cmd::Compress
                     | Cmd::Discard
+                    | Cmd::Hash
             )
         {
             return self.say(
@@ -853,6 +872,25 @@ impl App {
                     Err(_) => self.say(format!("No branch, tag or commit called \u{201c}{rev}\u{201d}"), true, None),
                 }
             }
+            Cmd::Unearth(path, last) => {
+                let Some(dir) = path.parent() else { return };
+                self.go(self.active, (dir.into(), Some(last)), true);
+                self.tab_mut().select_next = vec![name_of(&path)];
+                self.cfg.inspector = true;
+                self.say("This is the last commit that had it. Ctrl+R brings it back", false, None);
+            }
+            Cmd::Hash => {
+                let paths = self.tab().paths();
+                let [file] = &paths[..] else { return self.say("Select one file", false, None) };
+                if file.is_dir() {
+                    return self.say("Select a file, not a folder", false, None);
+                }
+                let file = file.clone();
+                self.op("Hashing", move |_, p| {
+                    let text = size::sha256(&file, p).map_err(fail)?;
+                    Ok(Done::Copied { note: format!("Copied SHA-256 {text}"), text })
+                });
+            }
             Cmd::Older => self.step_time(true),
             Cmd::Newer => self.step_time(false),
             Cmd::NewTab => self.new_tab(here),
@@ -900,6 +938,16 @@ impl App {
             }
             Cmd::Palette(mode) => {
                 let root = self.tab().repo.clone().unwrap_or(here);
+                if mode == Mode::Deleted {
+                    if self.tab().repo.is_none() {
+                        return self.say("Open a folder in a Git repository first", false, None);
+                    }
+                    let root = root.clone();
+                    self.w.spawn(move || Msg::Gone {
+                        items: git::deleted(&root, MAX_FILES, &|| true).unwrap_or_default(),
+                        root,
+                    });
+                }
                 if mode == Mode::Files {
                     let root = root.clone();
                     self.w.spawn(move || Msg::FileIndex { files: search::files(&root, MAX_FILES, &|| true), root });
@@ -1210,6 +1258,7 @@ impl App {
             (CMD, Key::G, Cmd::ToggleGrid),
             (Modifiers::NONE, Key::F6, Cmd::ToOther),
             (CMD | SHIFT, Key::F, Cmd::Palette(Mode::Text)),
+            (CMD | SHIFT, Key::O, Cmd::Palette(Mode::Deleted)),
             (CMD | SHIFT, Key::Z, Cmd::View(View::History)),
             (CMD | SHIFT, Key::N, Cmd::NewItem(true)),
             (CMD, Key::P, Cmd::Palette(Mode::Files)),

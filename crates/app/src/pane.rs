@@ -169,7 +169,7 @@ impl Tab {
     pub fn moment(&self) -> Option<usize> {
         let past = self.past.as_ref()?;
         let same = self.commits.iter().position(|c| c.id == past.id);
-        same.or_else(|| self.commits.iter().position(|c| c.at <= past.at))
+        same.or_else(|| self.commits.iter().position(|c| c.at < past.at))
     }
 
     /// This folder at this moment, for comparing.
@@ -497,7 +497,8 @@ impl Pane {
         ui.painter().circle(knob, 6.0, ink, Stroke::new(3.0, t.bg));
 
         let caption = pos2(left - 4.0, area.top() + 42.0);
-        let detail = hover.flatten().or(here).and_then(|i| tab.commits.get(i)).or(tab.past.as_ref());
+        // The commit on screen may not be on this folder's own timeline.
+        let detail = hover.flatten().and_then(|i| tab.commits.get(i)).or(tab.past.as_ref());
         match detail {
             Some(c) => {
                 let mut job = LayoutJob::default();
@@ -1012,6 +1013,9 @@ fn row_menu(ui: &mut Ui, s: &Shared, row: &Row, past: bool, in_repo: bool, edite
     item(ui, "Copy", "Ctrl+C", Cmd::Copy);
     if s.dual {
         item(ui, "Copy to other pane", "F6", Cmd::ToOther);
+    }
+    if !e.enterable {
+        item(ui, "Copy SHA-256", "", Cmd::Hash);
     }
     ui.menu_button("Copy path as", |ui| {
         for (how, label) in CopyAs::ALL {

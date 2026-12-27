@@ -11,7 +11,7 @@ use eframe::egui::{self, Align2, Id, ScrollArea, Sense, Ui, Vec2, vec2};
 use egui_phosphor::regular as icon;
 use foldback_core::{
     compare::Side,
-    git::{self, Commit, DiffLine, system_time},
+    git::{self, BlameLine, Commit, DiffLine, system_time},
     listing::{Kind, extension},
     paths::human_size,
 };
@@ -22,6 +22,7 @@ pub enum Page {
     Preview,
     Changes,
     History,
+    Blame,
 }
 
 /// Everything that decides what the panel shows. A new key means new work.
@@ -51,6 +52,7 @@ pub struct Inspector {
     texture: Option<egui::TextureHandle>,
     changes: Option<Result<Vec<DiffLine>, String>>,
     commits: Option<Vec<Commit>>,
+    blame: Option<Result<Vec<BlameLine>, String>>,
 }
 
 const MAX_READ: u64 = 32 << 20;
@@ -67,6 +69,7 @@ impl Inspector {
             texture: None,
             changes: None,
             commits: None,
+            blame: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl Inspector {
                 self.preview = Some(preview);
             }
             Msg::Changes { ticket, lines } if ticket == self.ticket => self.changes = Some(lines),
+            Msg::Blame { ticket, lines } if ticket == self.ticket => self.blame = Some(lines),
             Msg::FileHistory { ticket, commits } if ticket == self.ticket => self.commits = Some(commits),
             _ => {}
         }
@@ -100,7 +104,7 @@ impl Inspector {
         }
         // Keep the old picture while scrubbing one file, so it morphs instead of blinking.
         if self.key.as_ref().is_none_or(|k| k.path != key.path || k.page != key.page) {
-            (self.preview, self.changes, self.commits, self.texture) = (None, None, None, None);
+            (self.preview, self.changes, self.commits, self.texture, self.blame) = (None, None, None, None, None);
         }
         let ticket = self.latest.next();
         self.ticket = ticket;
@@ -127,6 +131,10 @@ impl Inspector {
             (Page::Changes, Some(root), Some(rel)) => w.spawn(move || {
                 let lines = git::diff_with_disk(&root, key.past.as_deref(), &rel).map_err(|e| e.to_string());
                 Msg::Changes { ticket, lines }
+            }),
+            (Page::Blame, Some(root), Some(rel)) => w.spawn(move || {
+                let lines = git::blame(&root, key.past.as_deref(), &rel).map_err(|e| e.to_string());
+                Msg::Blame { ticket, lines }
             }),
             (Page::History, Some(root), Some(rel)) => w.spawn(move || {
                 let commits = git::history(&root, &rel, 200, &|| latest.is(ticket)).unwrap_or_default();
@@ -178,9 +186,9 @@ impl Inspector {
         let e = &row.entry;
         let versus = other.map(|(a, b)| Versus(a.join(&e.name), b.join(&e.name)));
         let has_pages = tab.repo.is_some() || versus.is_some();
-        if e.kind == Kind::Dir && self.page == Page::Changes
+        if e.kind == Kind::Dir && matches!(self.page, Page::Changes | Page::Blame)
             || !has_pages
-            || self.page == Page::History && tab.repo.is_none()
+            || matches!(self.page, Page::History | Page::Blame) && tab.repo.is_none()
         {
             self.page = Page::Preview;
         }
@@ -222,8 +230,10 @@ impl Inspector {
                         },
                     ),
                     (Page::History, "History"),
+                    (Page::Blame, "Blame"),
                 ] {
-                    if page == Page::Changes && e.kind == Kind::Dir || page == Page::History && tab.repo.is_none() {
+                    let no_file = e.kind == Kind::Dir && matches!(page, Page::Changes | Page::Blame);
+                    if no_file || matches!(page, Page::History | Page::Blame) && tab.repo.is_none() {
                         continue;
                     }
                     let on = self.page == page;
@@ -299,9 +309,55 @@ impl Inspector {
                 }),
                 None => {}
             },
+            Page::Blame => self.show_blame(ui, pane, t, out),
             Page::History => self.history(ui, tab, pane, t, out),
         }
         settled
+    }
+
+    fn show_blame(&self, ui: &mut Ui, pane: usize, t: Theme, out: &mut Vec<Cmd>) {
+        let lines = match &self.blame {
+            Some(Ok(lines)) => lines,
+            Some(Err(e)) => {
+                return pad(ui, |ui| {
+                    ui.colored_label(t.dim, e);
+                });
+            }
+            None => return,
+        };
+        const LINE: f32 = 18.0;
+        const WHO: f32 = 150.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::vertical().id_salt("blame").auto_shrink(false).show_rows(ui, LINE, lines.len(), |ui, range| {
+            for n in range {
+                let line = &lines[n];
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE), Sense::click());
+                let y = r.center().y;
+                let id = line.commit.as_ref().map(|c| &c.id);
+                let first = n == 0 || lines[n - 1].commit.as_ref().map(|c| &c.id) != id;
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 0.0, t.hover);
+                }
+                if first {
+                    if n > 0 {
+                        ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1.0, t.line.gamma_multiply(0.6)));
+                    }
+                    let who = line.commit.as_ref().map_or("not committed".into(), |c| {
+                        format!("{} {}", c.author.split(' ').next().unwrap_or_default(), ago(system_time(c.at)))
+                    });
+                    let ink = if line.commit.is_none() { t.blue } else { t.dim };
+                    clipped(ui, egui::pos2(r.left() + 12.0, y), WHO - 18.0, &who, body(11.5), ink);
+                }
+                let text: String = line.text.chars().take(400).collect::<String>().replace('\t', "    ");
+                clipped(ui, egui::pos2(r.left() + WHO, y), r.width() - WHO - 6.0, &text, mono(12.0), t.text);
+                if let Some(c) = &line.commit {
+                    let tip = format!("{}\n{}, {}\nClick to go to this moment", c.summary, c.author, c.short());
+                    if resp.on_hover_text(tip).clicked() {
+                        out.push(Cmd::Seek(pane, Some((**c).clone())));
+                    }
+                }
+            }
+        });
     }
 
     fn history(&self, ui: &mut Ui, tab: &Tab, pane: usize, t: Theme, out: &mut Vec<Cmd>) {

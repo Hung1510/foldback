@@ -4,7 +4,7 @@ use crate::code::Code;
 use eframe::egui;
 use foldback_core::{
     compare::Verdict,
-    git::{Commit, DiffLine, Ref, RepoSummary, Since, Snapshot},
+    git::{BlameLine, Commit, Deleted, DiffLine, Ref, RepoSummary, Since, Snapshot},
     listing::Entry,
     reclaim::Junk,
     search::Hit,
@@ -39,6 +39,8 @@ pub enum Msg {
     Preview { ticket: u64, preview: Preview },
     Changes { ticket: u64, lines: Result<Vec<DiffLine>, String> },
     FileHistory { ticket: u64, commits: Vec<Commit> },
+    Gone { root: PathBuf, items: Vec<Deleted> },
+    Blame { ticket: u64, lines: Result<Vec<BlameLine>, String> },
     FileIndex { root: PathBuf, files: Vec<String> },
     Hits { ticket: u64, hits: Result<Vec<Hit>, String> },
     Repos { ticket: u64, rows: Vec<RepoSummary> },
@@ -62,6 +64,11 @@ pub enum Done {
     Undid(foldback_core::journal::Op),
     Redid(String),
     Said(String),
+    /// Text for the clipboard, and what to say about it.
+    Copied {
+        text: String,
+        note: String,
+    },
 }
 
 pub struct Worker {

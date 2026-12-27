@@ -2,12 +2,13 @@
 
 use crate::{
     app::Cmd,
-    pane::{clipped, name_of, right_aligned},
+    pane::{ago, clipped, name_of, right_aligned},
     theme::{Theme, body, bold, mono},
     work::Latest,
 };
 use eframe::egui::{self, Align2, Id, Key, Modifiers, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
 use foldback_core::{
+    git::{Deleted, system_time},
     rename::{Case, Pattern, Plan, preview},
     search::{self, Hit},
 };
@@ -30,6 +31,7 @@ pub enum Mode {
     Files,
     Text,
     Commands,
+    Deleted,
 }
 
 pub struct Palette {
@@ -37,6 +39,8 @@ pub struct Palette {
     pub root: PathBuf,
     pub query: String,
     pub files: Option<Vec<String>>,
+    /// What `files` stands for when looking for deleted ones, in the same order.
+    pub gone: Vec<Deleted>,
     pub hits: Result<Vec<Hit>, String>,
     pub latest: Latest,
     pub ticket: u64,
@@ -54,6 +58,7 @@ impl Palette {
             root,
             query: String::new(),
             files: None,
+            gone: vec![],
             hits: Ok(vec![]),
             latest: Latest::default(),
             ticket: 0,
@@ -84,6 +89,7 @@ impl Palette {
             Mode::Files => format!("Find a file in {}", name_of(&self.root)),
             Mode::Text => format!("Search inside files in {}", name_of(&self.root)),
             Mode::Commands => "Run a command".into(),
+            Mode::Deleted => format!("Find a file that was deleted from {}", name_of(&self.root)),
         };
         let edit = TextEdit::singleline(&mut self.query)
             .hint_text(hint)
@@ -118,7 +124,7 @@ impl Palette {
         }
         let mut chosen = (enter && n > 0).then_some(self.at);
         ui.spacing_mut().item_spacing.y = 0.0;
-        let height = if self.mode == Mode::Text { 42.0 } else { 30.0 };
+        let height = if matches!(self.mode, Mode::Text | Mode::Deleted) { 42.0 } else { 30.0 };
         let tall = (n as f32 * height).min(420.0);
         ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
             for i in 0..n {
@@ -140,6 +146,7 @@ impl Palette {
         if n == 0 {
             let text = match (&self.hits, self.mode) {
                 (Err(e), Mode::Text) => e.clone(),
+                (_, Mode::Deleted) if self.files.is_none() => "Reading the whole history\u{2026}".into(),
                 (_, Mode::Files) if self.files.is_none() => "Reading the folder\u{2026}".into(),
                 (_, Mode::Text) if self.query.trim().len() < 2 => {
                     "Type at least two letters. Files ignored by Git are skipped.".into()
@@ -157,6 +164,11 @@ impl Palette {
         match self.mode {
             Mode::Commands => out.push(self.commands()[i].2.clone()),
             Mode::Files => out.push(Cmd::Reveal(self.root.join(&self.matched[i]), side)),
+            Mode::Deleted => {
+                if let Some(d) = self.deleted(i) {
+                    out.push(Cmd::Unearth(self.root.join(&d.path), d.last.clone()));
+                }
+            }
             Mode::Text => {
                 if let Ok(h) = &self.hits {
                     out.push(Cmd::Reveal(h[i].path.clone(), side));
@@ -166,11 +178,16 @@ impl Palette {
         true
     }
 
+    fn deleted(&self, i: usize) -> Option<&Deleted> {
+        let at = self.files.as_ref()?.iter().position(|f| *f == self.matched[i])?;
+        self.gone.get(at)
+    }
+
     fn fill(&mut self) -> usize {
         match self.mode {
             Mode::Commands => self.commands().len(),
             Mode::Text => self.hits.as_ref().map_or(0, Vec::len).min(200),
-            Mode::Files => {
+            Mode::Files | Mode::Deleted => {
                 let Some(files) = &self.files else { return 0 };
                 let key = Some((self.query.clone(), files.len()));
                 if self.matched_for != key {
@@ -207,6 +224,15 @@ impl Palette {
                 let w = clipped(ui, left, 380.0, &name_of(p), body(13.5), t.text);
                 let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
                 clipped(ui, left + vec2(w + 10.0, 0.0), rect.width() - w - 34.0, &dir, body(12.0), t.dim);
+            }
+            Mode::Deleted => {
+                let Some(d) = self.deleted(i) else { return };
+                let at = egui::pos2(left.x, rect.top() + 13.0);
+                let w = clipped(ui, at, 380.0, &name_of(&d.path), body(13.5), t.red);
+                let dir = d.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                clipped(ui, at + vec2(w + 10.0, 0.0), rect.width() - w - 34.0, &dir, body(12.0), t.dim);
+                let when = format!("Deleted {} in {}", ago(system_time(d.by.at)), d.by.summary);
+                clipped(ui, at + vec2(0.0, 17.0), rect.width() - 24.0, &when, body(11.5), t.dim);
             }
             Mode::Text => {
                 let Ok(hits) = &self.hits else { return };
