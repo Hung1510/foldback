@@ -74,3 +74,11 @@ fn tar_links_are_skipped() {
     assert_eq!(fs::read_to_string(work.join("out/passwd")).unwrap(), "hi");
     assert_eq!(size::of(&work.join("out"), &|| true), 2);
 }
+
+#[test]
+fn sha256_matches_the_published_value() {
+    let (_dir, _j, work) = bench();
+    fs::write(work.join("abc"), "abc").unwrap();
+    let sum = size::sha256(&work.join("abc"), &Progress::default()).unwrap();
+    assert_eq!(sum, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}

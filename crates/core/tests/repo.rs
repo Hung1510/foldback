@@ -290,3 +290,41 @@ fn compares_disk_and_past_in_any_mix() {
     j.undo(None, false).unwrap();
     assert_eq!(fs::read_dir(copy).unwrap().count(), 0);
 }
+
+#[test]
+fn deleted_files_are_found_and_come_back() {
+    let b = Bench::new();
+    b.write("old/lost.rs", "precious");
+    b.write("moved.rs", "same content");
+    b.write("back.rs", "1");
+    b.commit("first");
+    fs::remove_dir_all(b.root().join("old")).unwrap();
+    fs::remove_file(b.root().join("moved.rs")).unwrap();
+    fs::remove_file(b.root().join("back.rs")).unwrap();
+    b.write("elsewhere.rs", "same content");
+    b.commit("clean up");
+    b.write("back.rs", "2");
+    b.commit("bring one back");
+
+    let gone = git::deleted(&b.root(), 100, &|| true).unwrap();
+    assert_eq!(gone.len(), 1, "moves and returned files are not deletions: {gone:?}");
+    assert_eq!((gone[0].path.as_path(), gone[0].by.summary.as_str()), (Path::new("old/lost.rs"), "clean up"));
+    actions::restore(&b.journal(), &b.root(), &gone[0].last.id, &gone[0].path, &Progress::default()).unwrap();
+    assert_eq!(fs::read_to_string(b.root().join("old/lost.rs")).unwrap(), "precious");
+}
+
+#[test]
+fn blame_names_each_line_and_spots_uncommitted_ones() {
+    let b = Bench::new();
+    b.write("f", "one\ntwo\n");
+    let first = b.commit("first");
+    b.write("f", "one\nTWO\n");
+    b.commit("second");
+    b.write("f", "zero\r\none\r\nTWO\r\n");
+    let who = |id: Option<&str>| -> Vec<Option<String>> {
+        let lines = git::blame(&b.root(), id, Path::new("f")).unwrap();
+        lines.into_iter().map(|l| l.commit.map(|c| c.summary.clone())).collect()
+    };
+    assert_eq!(who(None), [None, Some("first".into()), Some("second".into())]);
+    assert_eq!(who(Some(&first)), [Some("first".into()), Some("first".into())]);
+}

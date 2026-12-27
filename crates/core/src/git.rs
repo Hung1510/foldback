@@ -207,6 +207,98 @@ pub fn history(root: &Path, rel: &Path, limit: usize, keep_going: &dyn Fn() -> b
     Ok(out)
 }
 
+/// A file that some commit removed and that HEAD does not have.
+#[derive(Clone, Debug, Serialize)]
+pub struct Deleted {
+    pub path: PathBuf,
+    /// The commit that removed it.
+    pub by: Commit,
+    /// The commit just before, where it can still be read.
+    pub last: Commit,
+}
+
+/// Files deleted at some point in the history of HEAD, latest first, one row per path.
+/// A file that moved without changing is not listed.
+pub fn deleted(root: &Path, limit: usize, keep_going: &dyn Fn() -> bool) -> Result<Vec<Deleted>> {
+    let repo = open(root)?;
+    let mut walk = repo.revwalk()?;
+    if walk.push_head().is_err() {
+        return Ok(vec![]);
+    }
+    walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
+    let now = repo.head()?.peel_to_tree()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for oid in walk {
+        if out.len() >= limit || !keep_going() {
+            break;
+        }
+        let commit = repo.find_commit(oid?)?;
+        // What a merge removes was removed by a commit on one of its sides.
+        if commit.parent_count() != 1 {
+            continue;
+        }
+        let parent = commit.parent(0)?;
+        let diff = repo.diff_tree_to_tree(Some(&parent.tree()?), Some(&commit.tree()?), None)?;
+        let added: std::collections::HashSet<Oid> =
+            diff.deltas().filter(|d| d.status() == git2::Delta::Added).map(|d| d.new_file().id()).collect();
+        for d in diff.deltas().filter(|d| d.status() == git2::Delta::Deleted) {
+            let Some(path) = d.old_file().path() else { continue };
+            let plain = path.components().all(|c| matches!(c, Component::Normal(_)));
+            if !plain
+                || added.contains(&d.old_file().id())
+                || !seen.insert(path.to_path_buf())
+                || now.get_path(path).is_ok()
+            {
+                continue;
+            }
+            out.push(Deleted { path: clean(path), by: Commit::of(&commit), last: Commit::of(&parent) });
+        }
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// One line of a file and the commit it came from, None if it is not committed yet.
+#[derive(Clone, Debug)]
+pub struct BlameLine {
+    pub text: String,
+    pub commit: Option<std::sync::Arc<Commit>>,
+}
+
+/// Who last touched each line of `rel`, on disk or as of commit `id`.
+pub fn blame(root: &Path, id: Option<&str>, rel: &Path) -> Result<Vec<BlameLine>> {
+    let repo = open(root)?;
+    let mut opts = git2::BlameOptions::new();
+    let bytes = match id {
+        Some(id) => {
+            opts.newest_commit(Oid::from_str(id)?);
+            read_at(root, id, rel)?
+        }
+        None => std::fs::read(root.join(rel)).at(root.join(rel))?,
+    };
+    const MOST: usize = 1 << 20;
+    if bytes.len() > MOST || bytes.iter().take(8000).any(|&b| b == 0) {
+        return Err(Error::Refused("only text files up to 1 MB can be blamed".into()));
+    }
+    let committed = repo.blame_file(rel, Some(&mut opts))?;
+    // The repository has LF, so CRLF on disk would make every line look new.
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    let blame = if id.is_some() { committed } else { committed.blame_buffer(text.as_bytes())? };
+    let mut known: HashMap<Oid, Option<std::sync::Arc<Commit>>> = HashMap::new();
+    Ok(text
+        .lines()
+        .enumerate()
+        .map(|(n, line)| {
+            let oid = blame.get_line(n + 1).map(|h| h.final_commit_id()).unwrap_or(Oid::ZERO_SHA1);
+            let commit = known
+                .entry(oid)
+                .or_insert_with(|| repo.find_commit(oid).ok().map(|c| std::sync::Arc::new(Commit::of(&c))));
+            BlameLine { text: line.to_owned(), commit: commit.clone() }
+        })
+        .collect())
+}
+
 fn object_at(commit: &git2::Commit, rel: &Path) -> Option<Oid> {
     let tree = commit.tree().ok()?;
     if rel.as_os_str().is_empty() {

@@ -17,3 +17,23 @@ pub fn of(path: &Path, keep_going: &(dyn Fn() -> bool + Sync)) -> u64 {
     }
     bytes + dirs.par_iter().map(|d| of(d, keep_going)).sum::<u64>()
 }
+
+/// SHA-256 of a file in lower-case hex, the way release pages print it.
+pub fn sha256(path: &Path, p: &crate::ops::Progress) -> crate::Result<String> {
+    use crate::IoCtx;
+    use sha2::{Digest, Sha256};
+    use std::{io::Read, sync::atomic::Ordering::Relaxed};
+    let mut file = std::fs::File::open(path).at(path)?;
+    p.total.store(file.metadata().map_or(0, |m| m.len()), Relaxed);
+    let (mut hash, mut buf) = (Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        p.check()?;
+        let n = file.read(&mut buf).at(path)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        p.done.fetch_add(n as u64, Relaxed);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}

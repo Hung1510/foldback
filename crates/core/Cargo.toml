@@ -21,6 +21,7 @@ grep-searcher = "0.1"
 flate2 = "1"
 nucleo-matcher = "0.3"
 rayon = "1"
+sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 time = { version = "0.3", features = ["local-offset"] }
 regex = "1"
