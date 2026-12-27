@@ -23,6 +23,8 @@
 
 **Undo that you can rely on.** Copy, move, rename, delete, replace and restore are written to a journal *before* the disk is touched. So undo works after a restart, after a crash half-way through, and for things done from the command line. It never overwrites a newer file, and it stops if a copy was edited since.
 
+**Find files that no longer exist.** Ctrl+Shift+O searches every file the repository ever lost, says which commit removed it, and takes you to the last moment it was there. Ctrl+R brings it back.
+
 **Compare anything with anything.** Put two panes side by side and press Ctrl+Shift+D. Each side can be a folder, a commit or a branch, so you can read `main` against your feature branch, or last month against today, with nothing checked out. F6 copies a file across.
 
 **Discard changes, then change your mind.** `git restore` throws edits away for good. Here they go to the vault first, and Ctrl+Z brings them back.
@@ -31,7 +33,7 @@
 
 **See work that exists only on this machine.** One screen lists every repository with uncommitted edits, unpushed commits on *any* branch, or forgotten stashes.
 
-And the things you'd expect: tabs, a thumbnail grid, folder sizes, zip and tar, drag and drop, Git status, copy and paste with Windows Explorer, fuzzy find, search in files, bulk rename with live preview, syntax highlighting, light and dark themes, and *Copy path as* for WSL, Windows, repository-relative and GitHub links.
+And the things you'd expect: tabs, a thumbnail grid, folder sizes, zip and tar, drag and drop, Git status, blame, copy and paste with Windows Explorer, fuzzy find, search in files, bulk rename with live preview, syntax highlighting, light and dark themes, and *Copy path as* for WSL, Windows, repository-relative and GitHub links.
 
 ![Two panes comparing a folder in 2023 with today, with the diff of one file](docs/compare.png)
 
@@ -46,7 +48,13 @@ And the things you'd expect: tabs, a thumbnail grid, folder sizes, zip and tar, 
 
 Download the latest version for Windows or Linux from [Releases](https://github.com/Hung1510/foldback/releases), unpack it, and run `foldback`. The `fb` command line is in the same archive.
 
-Builds are not signed yet. Windows SmartScreen will warn you: choose *More info*, then *Run anyway*. The Linux build needs Ubuntu 24.04 or something as recent.
+From 0.3 on, you can check that a download was built by this repository and not swapped by someone else:
+
+```sh
+gh attestation verify foldback-v0.3.0-x86_64-pc-windows-msvc.zip -R Hung1510/foldback
+```
+
+Builds have no Windows code-signing certificate yet, so Windows SmartScreen will warn you: choose *More info*, then *Run anyway*. The Linux build needs Ubuntu 24.04 or something as recent.
 
 Or build it with [Rust](https://rustup.rs). This is the way to try it on macOS, which is untested so far:
 
@@ -66,6 +74,7 @@ Undid #41: Deleted 2 items
 $ fb at v1.2 src            # list a folder as it was at a tag
 $ fb at HEAD~20 src/lib.rs  # print a file from 20 commits ago
 $ fb restore v1.2 src/old   # bring something back, undoable
+$ fb deleted parser         # what was that file we removed?
 $ fb compare main:src dev:src   # how do two branches differ?
 $ fb discard src            # git restore, but undoable
 $ fb repos ~/code           # what would I lose if this disk died?
@@ -89,6 +98,7 @@ Its operations then show up in *Undo history* under that name, and you can take 
 | | | | |
 |---|---|---|---|
 | `Ctrl+P` | Find a file | `Alt+,` `Alt+.` | Older, newer commit |
+| `Ctrl+Shift+O` | Find a deleted file | | |
 | `Ctrl+Shift+F` | Search in files | `Esc` | Back to now |
 | `Ctrl+Shift+P` | All commands | `Ctrl+R` | Restore from the past |
 | `Ctrl+Z` `Ctrl+Y` | Undo, redo | `Ctrl+D` | Two panes |
@@ -107,7 +117,7 @@ Deleted and replaced files are *renamed* into a vault on the same disk, so delet
 
 ## Good to know
 
-- **It's early.** This is version 0.2. The file operations have automated tests on Windows and Linux on every push. macOS is untested, and reports from there are very welcome. Try it on something you can afford to lose first.
+- **It's early.** This is version 0.3. The file operations have automated tests on Windows and Linux on every push. macOS is untested, and reports from there are very welcome. Try it on something you can afford to lose first.
 - **The vault takes space** until you empty it: *Undo history*, or `fb purge --older-than 30`. Deleted files are not in the system recycle bin.
 - **Reclaim is permanent.** It's the one thing undo can't take back, which is why it's so strict.
 - **Not there yet:** browsing inside archives, network protocols, Git LFS, dragging files *out* to other programs, and sharing copied files with file managers on macOS and Linux (dragging *into* Foldback works everywhere).

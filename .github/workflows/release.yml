@@ -5,6 +5,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   # One job makes the draft, so parallel builds cannot make several.
@@ -59,6 +61,12 @@ jobs:
             tar czf "$dir.tar.gz" "$dir"
             shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
           fi
+      # Signed by GitHub, so a file swapped on the release page no longer verifies.
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            foldback-*.zip
+            foldback-*.tar.gz
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

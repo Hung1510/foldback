@@ -1,3 +1,10 @@
+## 0.3.0
+
+- **Find deleted files** with Ctrl+Shift+O. Search every file the repository ever lost, jump to the last commit that had it, and press Ctrl+R to bring it back. On the command line: `fb deleted`.
+- **Blame** in the inspector shows who wrote each line and when. Click a line to go to that moment.
+- **Copy SHA-256** of any file, or `fb hash`.
+- **Signed releases.** Downloads carry a build attestation from GitHub. Check one with `gh attestation verify FILE -R Hung1510/foldback`.
+
 ## 0.2.0
 
 - **Compare two panes** with Ctrl+Shift+D. Either side can be a folder, a commit or a branch, so you can see how two branches differ without checking out either one. F6 copies files across.
