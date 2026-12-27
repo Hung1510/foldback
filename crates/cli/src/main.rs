@@ -11,7 +11,7 @@ use foldback_core::{
     listing::{Kind, natural_cmp},
     ops::{Clash, Progress},
     paths::human_size,
-    reclaim, rename,
+    reclaim, rename, search, size,
 };
 use std::{
     io::{IsTerminal, Write},
@@ -74,6 +74,18 @@ enum Cmd {
     At { rev: String, path: Option<PathBuf> },
     /// Bring a file or folder back from a commit. Uncommitted changes go to the vault
     Restore { rev: String, path: PathBuf },
+    /// List files that were deleted at some point, with the command that brings each one back
+    Deleted {
+        /// Only paths that match, fuzzily
+        query: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        count: usize,
+    },
+    /// Print the SHA-256 of files
+    Hash {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Take tracked files back to what Git has staged. Unlike git restore, undo works
     Discard {
         #[arg(default_value = ".")]
@@ -191,6 +203,18 @@ fn run(cli: &Cli) -> Result<()> {
             let (root, rel) = in_repo(path)?;
             let commit = git::resolve(&root, rev)?;
             done(cli, &journal, actions::restore(&journal, &root, &commit.id, &rel, &quiet)?)
+        }
+        Cmd::Deleted { query, count } => deleted(cli, query.as_deref().unwrap_or(""), *count),
+        Cmd::Hash { paths } => {
+            for p in paths {
+                let sum = size::sha256(p, &quiet)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "path": p, "sha256": sum }));
+                } else {
+                    println!("{sum}  {}", p.display());
+                }
+            }
+            Ok(())
         }
         Cmd::Discard { paths } => {
             let (root, _) = in_repo(&paths[0])?;
@@ -356,6 +380,26 @@ fn compare_sides(cli: &Cli, left: &str, right: &str) -> Result<()> {
         }
     }
     println!("{DIM}{same} the same{DIM:#}");
+    Ok(())
+}
+
+fn deleted(cli: &Cli, query: &str, count: usize) -> Result<()> {
+    let (root, _) = in_repo(Path::new("."))?;
+    let all = git::deleted(&root, usize::MAX, &|| true)?;
+    let names: Vec<String> = all.iter().map(|d| d.path.to_string_lossy().replace('\\', "/")).collect();
+    let hits = search::fuzzy(&names, query, count);
+    let rows: Vec<_> =
+        hits.iter().filter_map(|h| names.iter().position(|n| n == *h)).map(|i| (&names[i], &all[i])).collect();
+    if cli.json {
+        println!("{}", serde_json::to_string(&rows.iter().map(|r| r.1).collect::<Vec<_>>())?);
+        return Ok(());
+    }
+    for (name, d) in &rows {
+        println!("{RED}{name}{RED:#}");
+        println!("  {DIM}deleted {} in \"{}\"{DIM:#}", ago(git::system_time(d.by.at)), d.by.summary);
+        println!("  {DIM}fb restore {} {name}{DIM:#}", d.last.short());
+    }
+    println!("{DIM}{} of {} deleted files shown, from the repository root{DIM:#}", rows.len(), all.len());
     Ok(())
 }
 
